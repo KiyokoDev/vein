@@ -1,0 +1,287 @@
+/// GGUF v3 reader and Qwen2 metadata/tensor lookup.
+namespace llm
+
+pub struct Error { msg: str }
+
+/// Tensor slots per layer, in this order.
+pub const PER_LAYER: u64 = 12
+pub const T_ATTN_NORM: u64 = 0
+pub const T_Q: u64 = 1
+pub const T_Q_BIAS: u64 = 2
+pub const T_K: u64 = 3
+pub const T_K_BIAS: u64 = 4
+pub const T_V: u64 = 5
+pub const T_V_BIAS: u64 = 6
+pub const T_O: u64 = 7
+pub const T_FFN_NORM: u64 = 8
+pub const T_GATE: u64 = 9
+pub const T_UP: u64 = 10
+pub const T_DOWN: u64 = 11
+
+@derive(Copy)
+pub struct Tensor {
+    off: u64,
+    kind: u32,
+    rows: u64,
+    cols: u64,
+}
+
+pub struct Model {
+    n_layers: u64,
+    n_embd: u64,
+    n_ff: u64,
+    n_head: u64,
+    n_kv: u64,
+    head_dim: u64,
+    vocab: u64,
+    rope_base: f64,
+    eps: f32,
+    tensors: Vec<Tensor>,
+    bytes: Vec<u8>,
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn u64_at(b: [u8], at: u64) -> u64 {
+    u32_at(b, at).to_u64() | (u32_at(b, at + 4).to_u64() << 32)
+}
+
+pub fn f32_at(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(u32_at(b, at))
+}
+
+pub fn f16_at(b: [u8], at: u64) -> f32 {
+    std.f16.to_f32(std.f16.from_bits(u16_at(b, at)))
+}
+
+priv fn key_eq(b: [u8], start: u64, len: u64, name: str) -> bool {
+    if len != name.len() {
+        return false
+    }
+    let i = 0
+    while i < len {
+        if b[start + i] != name.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn scalar_size(t: u32) -> u64 {
+    match t {
+        0 | 1 | 7 => 1,
+        2 | 3 => 2,
+        4 | 5 | 6 => 4,
+        10 | 11 | 12 => 8,
+        _ => 0,
+    }
+}
+
+/// Skip one metadata value of type `t` starting at `at`; return the next offset.
+priv fn skip_value(b: [u8], at: u64, t: u32) -> u64 {
+    if t == 8 {
+        let n = u64_at(b, at)
+        at + 8 + n
+    } else if t == 9 {
+        let et = u32_at(b, at)
+        let n = u64_at(b, at + 4)
+        let p = at + 12
+        let j: u64 = 0
+        let q = p
+        while j < n {
+            q = skip_value(b, q, et)
+            j += 1
+        }
+        q
+    } else {
+        at + scalar_size(t)
+    }
+}
+
+priv fn read_int(b: [u8], at: u64, t: u32) -> u64 {
+    match t {
+        0 | 1 | 2 | 3 => u32_at(b, at).to_u64(),
+        4 => u32_at(b, at).to_u64(),
+        5 => u32_at(b, at).to_i32().to_u64(),
+        10 => u64_at(b, at),
+        11 => u64_at(b, at).to_i64().to_u64(),
+        _ => 0,
+    }
+}
+
+priv fn read_float(b: [u8], at: u64, t: u32) -> f64 {
+    if t == 12 {
+        std.f64.from_bits(u64_at(b, at))
+    } else {
+        f32_at(b, at).to_f64()
+    }
+}
+
+/// Slot index for a tensor name, or None when we ignore it.
+priv fn tensor_slot(name: str, n_layers: u64) -> Option<u64> {
+    if name == "token_embd.weight" {
+        return .Some(n_layers * PER_LAYER)
+    }
+    if name == "output_norm.weight" {
+        return .Some(n_layers * PER_LAYER + 1)
+    }
+    if name == "output.weight" {
+        return .Some(n_layers * PER_LAYER + 2)
+    }
+    if !name.starts_with("blk.") {
+        return .None
+    }
+    let layer: u64 = 0
+    let k: u64 = 4
+    while k < name.len() && name.byte(k) >= '0' && name.byte(k) <= '9' {
+        layer = layer * 10 + (name.byte(k) - '0').to_u64()
+        k += 1
+    }
+    if k >= name.len() || name.byte(k) != '.' || layer >= n_layers {
+        return .None
+    }
+    let suffix = name[k + 1..]
+    if suffix == "attn_norm.weight" {
+        return .Some(layer * PER_LAYER + T_ATTN_NORM)
+    }
+    if suffix == "attn_q.weight" {
+        return .Some(layer * PER_LAYER + T_Q)
+    }
+    if suffix == "attn_q.bias" {
+        return .Some(layer * PER_LAYER + T_Q_BIAS)
+    }
+    if suffix == "attn_k.weight" {
+        return .Some(layer * PER_LAYER + T_K)
+    }
+    if suffix == "attn_k.bias" {
+        return .Some(layer * PER_LAYER + T_K_BIAS)
+    }
+    if suffix == "attn_v.weight" {
+        return .Some(layer * PER_LAYER + T_V)
+    }
+    if suffix == "attn_v.bias" {
+        return .Some(layer * PER_LAYER + T_V_BIAS)
+    }
+    if suffix == "attn_output.weight" {
+        return .Some(layer * PER_LAYER + T_O)
+    }
+    if suffix == "ffn_norm.weight" {
+        return .Some(layer * PER_LAYER + T_FFN_NORM)
+    }
+    if suffix == "ffn_gate.weight" {
+        return .Some(layer * PER_LAYER + T_GATE)
+    }
+    if suffix == "ffn_up.weight" {
+        return .Some(layer * PER_LAYER + T_UP)
+    }
+    if suffix == "ffn_down.weight" {
+        return .Some(layer * PER_LAYER + T_DOWN)
+    }
+    .None
+}
+
+pub fn load(path: str) -> Model needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() < 24 {
+        fail Error { msg: "file is too small" }
+    }
+    if !(bytes[0] == 'G' && bytes[1] == 'G' && bytes[2] == 'U' && bytes[3] == 'F') {
+        fail Error { msg: "bad GGUF magic" }
+    }
+    let n_tensors = u64_at(bytes, 8)
+    let n_kv = u64_at(bytes, 16)
+    let n_layers: u64 = 0
+    let n_embd: u64 = 0
+    let n_ff: u64 = 0
+    let n_head: u64 = 0
+    let n_kv_heads: u64 = 0
+    let rope_base: f64 = 10000.0
+    let eps: f32 = 0.00001
+    let alignment: u64 = 32
+    let at = 24
+    let i: u64 = 0
+    while i < n_kv {
+        let klen = u64_at(bytes, at)
+        let kstart = at + 8
+        at = kstart + klen
+        let vt = u32_at(bytes, at)
+        at += 4
+        if key_eq(bytes, kstart, klen, "qwen2.block_count") {
+            n_layers = read_int(bytes, at, vt)
+        } else if key_eq(bytes, kstart, klen, "qwen2.embedding_length") {
+            n_embd = read_int(bytes, at, vt)
+        } else if key_eq(bytes, kstart, klen, "qwen2.feed_forward_length") {
+            n_ff = read_int(bytes, at, vt)
+        } else if key_eq(bytes, kstart, klen, "qwen2.attention.head_count") {
+            n_head = read_int(bytes, at, vt)
+        } else if key_eq(bytes, kstart, klen, "qwen2.attention.head_count_kv") {
+            n_kv_heads = read_int(bytes, at, vt)
+        } else if key_eq(bytes, kstart, klen, "qwen2.rope.freq_base") {
+            rope_base = read_float(bytes, at, vt)
+        } else if key_eq(bytes, kstart, klen, "qwen2.attention.layer_norm_rms_epsilon") {
+            eps = read_float(bytes, at, vt).to_f32()
+        } else if key_eq(bytes, kstart, klen, "general.alignment") {
+            alignment = read_int(bytes, at, vt)
+        }
+        at = skip_value(bytes, at, vt)
+        i += 1
+    }
+    if n_layers == 0 || n_embd == 0 || n_head == 0 || n_kv_heads == 0 {
+        fail Error { msg: "missing qwen2 metadata" }
+    }
+    let n_slots = n_layers * PER_LAYER + 3
+    let zero = Tensor { off: 0, kind: 0, rows: 0, cols: 0 }
+    let tensors: Vec<Tensor> = Vec.filled(n_slots, zero)
+    let j: u64 = 0
+    while j < n_tensors {
+        let nlen = u64_at(bytes, at)
+        let nstart = at + 8
+        let nend = nstart + nlen
+        at = nend
+        let nd = u32_at(bytes, at)
+        at += 4
+        let d0 = u64_at(bytes, at)
+        let d1 = if nd >= 2 {
+            u64_at(bytes, at + 8)
+        } else {
+            1
+        }
+        at += nd.to_u64() * 8
+        let tt = u32_at(bytes, at)
+        at += 4
+        let off = u64_at(bytes, at)
+        at += 8
+        let name = std.text.from_utf8_slice(bytes[nstart..nend]) ?? ""
+        if name.len() > 0 {
+            if tensor_slot(name, n_layers) is .Some(slot) {
+                tensors[slot] = Tensor { off: off, kind: tt, rows: d1, cols: d0 }
+            }
+        }
+        j += 1
+    }
+    let data_start = ((at + alignment - 1) / alignment) * alignment
+    for t in mut tensors {
+        t.off += data_start
+    }
+    let vocab = tensors[n_layers * PER_LAYER].rows
+    Model {
+        n_layers: n_layers,
+        n_embd: n_embd,
+        n_ff: n_ff,
+        n_head: n_head,
+        n_kv: n_kv_heads,
+        head_dim: n_embd / n_head,
+        vocab: vocab,
+        rope_base: rope_base,
+        eps: eps,
+        tensors: tensors,
+        bytes: bytes,
+    }
+}
