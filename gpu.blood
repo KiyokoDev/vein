@@ -33,17 +33,18 @@ const KERNEL_SOURCE_C: std.ffi.CStr = c"inline float f16f(uint h) {
     if (e == 31u) return as_float((s << 31) | 0x7F800000u | (m << 13));
     return as_float((s << 31) | ((e + 112u) << 23) | (m << 13));
 }
-__kernel void q4_pack(__global const uchar* src, __global uchar* dst, const uint rows, const uint blocks) {
+__kernel void q4_pack(__global const uchar* src, __global uchar* dst, const uint blocks, const uint r_base, const uint rc, const uint rows) {
     ulong i = (ulong)get_global_id(0);
-    ulong total = (ulong)rows * (ulong)blocks;
+    ulong total = (ulong)rc * (ulong)blocks;
     if (i >= total) return;
-    uint r = (uint)(i % (ulong)rows);
-    uint b = (uint)(i / (ulong)rows);
-    __global const uchar* s = src + ((ulong)r * (ulong)blocks + (ulong)b) * 18ul;
-    __global uchar* q = dst + i * 16ul;
+    uint lr = (uint)(i % (ulong)rc);
+    uint b = (uint)(i / (ulong)rc);
+    __global const uchar* s = src + ((ulong)lr * (ulong)blocks + (ulong)b) * 18ul;
+    ulong idx = (ulong)b * (ulong)rows + (ulong)(r_base + lr);
+    __global uchar* q = dst + idx * 16ul;
     for (int j = 0; j < 16; j++) q[j] = s[2 + j];
-    __global ushort* d = (__global ushort*)(dst + total * 16ul);
-    d[i] = (ushort)s[0] | ((ushort)s[1] << 8);
+    __global ushort* d = (__global ushort*)(dst + (ulong)rows * (ulong)blocks * 16ul);
+    d[idx] = (ushort)s[0] | ((ushort)s[1] << 8);
 }
 #define QT 16
 __kernel void q4_gemm(__global const uchar* w, __global const float* x, __global float* y, const uint k, const uint rows, const uint nt, const uint yoff) {
@@ -211,7 +212,7 @@ priv fn set_u32(kern: u64, idx: u32, val: u32) -> i32 needs { OpenCl } {
 }
 
 /// Start OpenCL, build the kernels, and upload all Q4_0 and Q6_K weights to the GPU.
-pub fn gpu_init(m: Model, n_ctx: u64) -> Gpu needs { OpenCl } fails { Error } {
+pub fn gpu_init(m: Model, n_ctx: u64, fd: i32) -> Gpu needs { OpenCl, std.os.Libc } fails { Error } {
     let plats: Vec<u64> = Vec.filled(1, 0)
     let np: Vec<u32> = Vec.filled(1, 0)
     let rc = OpenCl.clGetPlatformIDs(1, plats, np)
@@ -301,6 +302,12 @@ pub fn gpu_init(m: Model, n_ctx: u64) -> Gpu needs { OpenCl } fails { Error } {
     let n_slots = nl * PER_LAYER + 3
     let w_buf: Vec<u64> = Vec.filled(n_slots, 0)
     let mem_err: Vec<i32> = Vec.filled(1, 0)
+    // Raw Q4_0 chunks go through this scratch device buffer, then get repacked.
+    let raw_cap: u64 = 8 * 1024 * 1024 + 65536
+    let raw_buf = OpenCl.clCreateBuffer(ctx, 4, raw_cap, 0, mem_err)
+    if raw_buf == 0 {
+        fail Error { msg: "opencl: scratch buffer failed" }
+    }
     layer = 0
     while layer < nl {
         let base = layer * PER_LAYER
@@ -308,33 +315,35 @@ pub fn gpu_init(m: Model, n_ctx: u64) -> Gpu needs { OpenCl } fails { Error } {
         for s in slots {
             let slot = base + s
             let t = m.tensors[slot]
-            let size = if t.kind == 2 {
-                t.rows * (t.cols / 32) * 18
-            } else {
-                t.rows * t.cols * 4
-            }
+            let blocks = t.cols / 32
+            let row_bytes = blocks * 18
+            let size = t.rows * row_bytes
             let buf = OpenCl.clCreateBuffer(ctx, 4, size, 0, mem_err)
             if buf == 0 {
                 fail Error { msg: "opencl: weight buffer failed" }
             }
-            if t.kind == 2 {
-                // Q4_0: upload raw bytes to a scratch buffer, repack on the GPU into
-                // (per k-block) 16-byte quants for rows + 2-byte scales for rows.
-                let raw = OpenCl.clCreateBuffer(ctx, 4, size, 0, mem_err)
-                if raw == 0 {
-                    fail Error { msg: "opencl: weight buffer failed" }
+            let rows_per = std.num.max(1, (8 * 1024 * 1024) / row_bytes)
+            let r0: u64 = 0
+            while r0 < t.rows {
+                let rc = std.num.min(rows_per, t.rows - r0)
+                let nbytes = rc * row_bytes
+                let chunk: Vec<u8> = Vec.filled(nbytes, 0)
+                let got = read_at(fd, mut chunk, t.off + r0 * row_bytes)?
+                if got != nbytes {
+                    fail Error { msg: "opencl: weight read failed" }
                 }
-                let wrc = OpenCl.clEnqueueWriteBufferU8(q, raw, 1, 0, size, m.bytes[t.off..t.off + size], 0, 0, 0)
+                let wrc = OpenCl.clEnqueueWriteBufferU8(q, raw_buf, 1, 0, nbytes, chunk, 0, 0, 0)
                 if wrc != 0 {
                     fail Error { msg: "opencl: weight upload failed" }
                 }
-                let blocks = t.cols / 32
                 let perr = 0
-                perr += set_u64(k_pack, 0, raw)
+                perr += set_u64(k_pack, 0, raw_buf)
                 perr += set_u64(k_pack, 1, buf)
-                perr += set_u32(k_pack, 2, t.rows.to_u32())
-                perr += set_u32(k_pack, 3, blocks.to_u32())
-                let total = t.rows * blocks
+                perr += set_u32(k_pack, 2, blocks.to_u32())
+                perr += set_u32(k_pack, 3, r0.to_u32())
+                perr += set_u32(k_pack, 4, rc.to_u32())
+                perr += set_u32(k_pack, 5, t.rows.to_u32())
+                let total = rc * blocks
                 let gl: Vec<u64> = Vec.with_capacity(1)
                 gl.push(((total + 63) / 64) * 64)
                 let ll: Vec<u64> = Vec.with_capacity(1)
@@ -343,18 +352,13 @@ pub fn gpu_init(m: Model, n_ctx: u64) -> Gpu needs { OpenCl } fails { Error } {
                 if perr != 0 {
                     fail Error { msg: "opencl: weight repack failed" }
                 }
-                let _ = OpenCl.clReleaseMemObject(raw)
-            } else {
-                let wrc = OpenCl.clEnqueueWriteBufferU8(q, buf, 1, 0, size, m.bytes[t.off..t.off + size], 0, 0, 0)
-                if wrc != 0 {
-                    fail Error { msg: "opencl: weight upload failed" }
-                }
+                r0 += rc
             }
             w_buf[slot] = buf
         }
         layer += 1
     }
-    // Q6_K output projection.
+    // Q6_K output projection: streamed in 8 MB chunks from the file.
     let out_slot = nl * PER_LAYER + 2
     let ot = m.tensors[out_slot]
     let osize = ot.rows * (ot.cols / 256) * 210
@@ -362,9 +366,19 @@ pub fn gpu_init(m: Model, n_ctx: u64) -> Gpu needs { OpenCl } fails { Error } {
     if obuf == 0 {
         fail Error { msg: "opencl: output buffer failed" }
     }
-    let owrc = OpenCl.clEnqueueWriteBufferU8(q, obuf, 1, 0, osize, m.bytes[ot.off..ot.off + osize], 0, 0, 0)
-    if owrc != 0 {
-        fail Error { msg: "opencl: output upload failed" }
+    let ooff: u64 = 0
+    while ooff < osize {
+        let nbytes = std.num.min(8 * 1024 * 1024, osize - ooff)
+        let chunk: Vec<u8> = Vec.filled(nbytes, 0)
+        let got = read_at(fd, mut chunk, ot.off + ooff)?
+        if got != nbytes {
+            fail Error { msg: "opencl: output read failed" }
+        }
+        let owrc = OpenCl.clEnqueueWriteBufferU8(q, obuf, 1, ooff, nbytes, chunk, 0, 0, 0)
+        if owrc != 0 {
+            fail Error { msg: "opencl: output upload failed" }
+        }
+        ooff += nbytes
     }
     w_buf[out_slot] = obuf
     let xf = n_ctx * max_k
@@ -376,8 +390,10 @@ pub fn gpu_init(m: Model, n_ctx: u64) -> Gpu needs { OpenCl } fails { Error } {
         fail Error { msg: "opencl: scratch buffer failed" }
     }
     let _ = OpenCl.clFinish(q)
+    let _ = OpenCl.clReleaseMemObject(raw_buf)
     let _ = OpenCl.clReleaseKernel(k_pack)
     let _ = OpenCl.clReleaseProgram(prog)
+    close_raw(fd)
     Gpu {
         ctx: ctx,
         queue: q,

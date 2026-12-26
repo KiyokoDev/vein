@@ -54,13 +54,15 @@ priv fn push_ids(mut s: str, title: str, ids: [u64], n: u64) {
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     provide { std.tasks.PoolTasks } {
-        provide { llm.OpenCl } {
-            run()
+        provide { std.os.Libc } {
+            provide { llm.OpenCl } {
+                run()
+            }
         }
     }
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, OpenCl } {
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, OpenCl } {
     try {
         let raw_args = std.os.args()
         let use_gpu = false
@@ -79,7 +81,13 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             return 2
         }
         let t_load = std.perf.now_ns()
-        let m = load(args[0])?
+        let (m, fd) = if use_gpu {
+            let gf = load_gpu(args[0])?
+            (gf.m, gf.fd)
+        } else {
+            let nofd: i32 = -1
+            (load(args[0])?, nofd)
+        }
         let load_s = (std.perf.now_ns() - t_load).to_f64() / 1_000_000_000.0
         let mode = args[1]
         if mode == "bench" {
@@ -95,12 +103,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             }
             let t_gpu = std.perf.now_ns()
             let g: Option<Gpu> = if use_gpu {
-                .Some(gpu_init(m, n_prompt + n_gen + 4)?)
+                .Some(gpu_init(m, n_prompt + n_gen + 4, fd)?)
             } else {
                 .None
-            }
-            if g is .Some(_) {
-                compact_for_gpu(mut m)
             }
             let gpu_s = (std.perf.now_ns() - t_gpu).to_f64() / 1_000_000_000.0
             let t_pp = std.perf.now_ns()
@@ -185,12 +190,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             let st = new_state(m, prompt_ids.len() + n_gen + 4)
             let t_gpu = std.perf.now_ns()
             let g: Option<Gpu> = if use_gpu {
-                .Some(gpu_init(m, prompt_ids.len() + n_gen + 4)?)
+                .Some(gpu_init(m, prompt_ids.len() + n_gen + 4, fd)?)
             } else {
                 .None
-            }
-            if g is .Some(_) {
-                compact_for_gpu(mut m)
             }
             let gpu_s = (std.perf.now_ns() - t_gpu).to_f64() / 1_000_000_000.0
             let t_pp = std.perf.now_ns()
@@ -247,12 +249,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
                 i += 1
             }
             let g: Option<Gpu> = if use_gpu {
-                .Some(gpu_init(m, args.len() - 1 + n_gen + 4)?)
+                .Some(gpu_init(m, args.len() - 1 + n_gen + 4, fd)?)
             } else {
                 .None
-            }
-            if g is .Some(_) {
-                compact_for_gpu(mut m)
             }
             if g is .Some(gv) {
                 gpu_forward_batch(m, mut st, gv, prompt_ids, prompt_ids.len())?
