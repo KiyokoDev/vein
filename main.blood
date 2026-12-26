@@ -21,6 +21,23 @@ priv fn peak_rss_mb() -> u64 needs { std.sys.Fs } {
     0
 }
 
+priv fn cur_rss_mb() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in text.lines() {
+        if line.starts_with("VmRSS:") {
+            let rest = line[6..].trim()
+            let num: u64 = 0
+            let i: u64 = 0
+            while i < rest.len() && rest.byte(i) >= '0' && rest.byte(i) <= '9' {
+                num = num * 10 + (rest.byte(i) - '0').to_u64()
+                i += 1
+            }
+            return num / 1024
+        }
+    }
+    0
+}
+
 priv fn push_ids(mut s: str, title: str, ids: [u64], n: u64) {
     s.push(title)
     let count = std.num.min(ids.len(), n)
@@ -82,6 +99,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             } else {
                 .None
             }
+            if g is .Some(_) {
+                compact_for_gpu(mut m)
+            }
             let gpu_s = (std.perf.now_ns() - t_gpu).to_f64() / 1_000_000_000.0
             let t_pp = std.perf.now_ns()
             if g is .Some(gv) {
@@ -123,6 +143,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             out.push("tg${n_gen}_tps=${fmt2(n_gen.to_f64() / tg_s)} (${fmt2(tg_s)} s)\n")
             let rss = peak_rss_mb()
             out.push("peak_rss_mb=$rss\n")
+            out.push("rss_mb=${cur_rss_mb()}\n")
             std.sys.Stdio.write_out(out)?
         } else if mode == "tok" {
             if args.len() < 3 {
@@ -167,6 +188,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
                 .Some(gpu_init(m, prompt_ids.len() + n_gen + 4)?)
             } else {
                 .None
+            }
+            if g is .Some(_) {
+                compact_for_gpu(mut m)
             }
             let gpu_s = (std.perf.now_ns() - t_gpu).to_f64() / 1_000_000_000.0
             let t_pp = std.perf.now_ns()
@@ -226,6 +250,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
                 .Some(gpu_init(m, args.len() - 1 + n_gen + 4)?)
             } else {
                 .None
+            }
+            if g is .Some(_) {
+                compact_for_gpu(mut m)
             }
             if g is .Some(gv) {
                 gpu_forward_batch(m, mut st, gv, prompt_ids, prompt_ids.len())?

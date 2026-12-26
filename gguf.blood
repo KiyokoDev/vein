@@ -312,3 +312,85 @@ pub fn load(path: str) -> Model needs { std.sys.Fs } fails { std.sys.IoError, Er
         eos: eos,
     }
 }
+
+/// Number of bytes of one tensor payload in `m.bytes`.
+priv fn tensor_bytes(t: Tensor) -> u64 {
+    if t.kind == 2 {
+        t.rows * (t.cols / 32) * 18
+    } else if t.kind == 14 {
+        t.rows * (t.cols / 256) * 210
+    } else {
+        t.rows * t.cols * 4
+    }
+}
+
+/// In GPU mode the CPU no longer needs the Q4_0 layer weights or the Q6_K output
+/// weight (they live in video memory). Copy the embedding table, norms, biases and
+/// tokenizer data into a smaller buffer, remap their offsets and drop the rest.
+pub fn compact_for_gpu(mut m: Model) {
+    let nl = m.n_layers
+    let old = m.bytes
+    let emb = m.tensors[nl * PER_LAYER]
+    let cap = tensor_bytes(emb) + 16_000_000
+    let new_bytes: Vec<u8> = Vec.with_capacity(cap)
+    // Tokenizer token strings.
+    let tok_start = m.tok_off
+    let p = tok_start
+    let i: u64 = 0
+    while i < m.tok_n {
+        let len = u64_at(old, p)
+        p = p + 8 + len
+        i += 1
+    }
+    let tok_end = p
+    let new_tok = new_bytes.len()
+    let ci: u64 = tok_start
+    while ci < tok_end {
+        new_bytes.push(old[ci])
+        ci += 1
+    }
+    // Tokenizer merge strings.
+    let merg_start = m.merg_off
+    p = merg_start
+    i = 0
+    while i < m.merg_n {
+        let len = u64_at(old, p)
+        p = p + 8 + len
+        i += 1
+    }
+    let merg_end = p
+    let new_merg = new_bytes.len()
+    ci = merg_start
+    while ci < merg_end {
+        new_bytes.push(old[ci])
+        ci += 1
+    }
+    // Embedding table, output norm, per-layer norms and biases.
+    let n_slots = nl * PER_LAYER + 3
+    let slot: u64 = 0
+    while slot < n_slots {
+        let keep = if slot < nl * PER_LAYER {
+            let s = slot % PER_LAYER
+            s == T_ATTN_NORM || s == T_Q_BIAS || s == T_K_BIAS || s == T_V_BIAS || s == T_FFN_NORM
+        } else {
+            slot != nl * PER_LAYER + 2
+        }
+        if keep {
+            let t = m.tensors[slot]
+            if t.rows > 0 {
+                let size = tensor_bytes(t)
+                let newoff = new_bytes.len()
+                let cj: u64 = 0
+                while cj < size {
+                    new_bytes.push(old[t.off + cj])
+                    cj += 1
+                }
+                m.tensors[slot] = Tensor { off: newoff, kind: t.kind, rows: t.rows, cols: t.cols }
+            }
+        }
+        slot += 1
+    }
+    m.bytes = new_bytes
+    m.tok_off = new_tok
+    m.merg_off = new_merg
+}

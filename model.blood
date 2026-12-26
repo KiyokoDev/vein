@@ -35,18 +35,18 @@ pub fn new_state(m: Model, n_ctx: u64) -> State {
     }
 }
 
-/// Attention for one layer and one query position; K and V are already in the cache.
-/// `q` is read at q[off .. off + n_head * head_dim].
+/// Attention for one layer, query position `pos`, heads [h0, h1); returns (h1-h0)*head_dim.
 @overflow(wrap)
-pub fn attention(m: Model, mut st: State, layer: u64, q: [f32], off: u64, pos: u64) -> Vec<f32> {
+priv fn attention_heads(m: Model, kv_k: [f32], kv_v: [f32], n_ctx: u64, layer: u64, q: [f32], off: u64, pos: u64, h0: u64, h1: u64) -> Vec<f32> {
     let hd = m.head_dim
     let kv_dim = m.n_kv * hd
     let group = m.n_head / m.n_kv
     let scale = 1.0 / std.f32.sqrt(hd.to_f32())
-    let layer_off = layer * st.n_ctx * kv_dim
-    let out: Vec<f32> = Vec.filled(m.n_embd, 0.0)
-    let h: u64 = 0
-    while h < m.n_head {
+    let layer_off = layer * n_ctx * kv_dim
+    let scores: Vec<f32> = Vec.filled(pos + 1, 0.0)
+    let out: Vec<f32> = Vec.with_capacity((h1 - h0) * hd)
+    let h: u64 = h0
+    while h < h1 {
         let kvh = h / group
         let qoff = off + h * hd
         let kbase_h = kvh * hd
@@ -54,8 +54,8 @@ pub fn attention(m: Model, mut st: State, layer: u64, q: [f32], off: u64, pos: u
         let t: u64 = 0
         while t <= pos {
             let kbase = layer_off + t * kv_dim + kbase_h
-            let s = dot_at(q, qoff, st.kv_k, kbase, hd) * scale
-            st.scores[t] = s
+            let s = dot_at(q, qoff, kv_k, kbase, hd) * scale
+            scores[t] = s
             if s > maxv {
                 maxv = s
             }
@@ -64,8 +64,8 @@ pub fn attention(m: Model, mut st: State, layer: u64, q: [f32], off: u64, pos: u
         let sum: f32 = 0.0
         t = 0
         while t <= pos {
-            let e = std.f32.exp(st.scores[t] - maxv)
-            st.scores[t] = e
+            let e = std.f32.exp(scores[t] - maxv)
+            scores[t] = e
             sum += e
             t += 1
         }
@@ -75,16 +75,33 @@ pub fn attention(m: Model, mut st: State, layer: u64, q: [f32], off: u64, pos: u
             let acc: f32 = 0.0
             t = 0
             while t <= pos {
-                let vv = st.kv_v[layer_off + t * kv_dim + kbase_h + d]
-                acc += st.scores[t] * vv
+                let vv = kv_v[layer_off + t * kv_dim + kbase_h + d]
+                acc += scores[t] * vv
                 t += 1
             }
-            out[h * hd + d] = acc * inv
+            out.push(acc * inv)
             d += 1
         }
         h += 1
     }
     out
+}
+
+/// Attention for one layer and one query position; K and V are already in the cache.
+/// `q` is read at q[off .. off + n_head * head_dim]. Heads are split over 16 tasks.
+pub fn attention(m: Model, mut st: State, layer: u64, q: [f32], off: u64, pos: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let chunks: u64 = 16
+    let per = (m.n_head + chunks - 1) / chunks
+    let parts = std.tasks.for_n_bounded(chunks, chunks, { c =>
+        let h0 = c * per
+        let h1 = std.num.min(m.n_head, h0 + per)
+        if h0 >= h1 {
+            empty_f32()
+        } else {
+            attention_heads(m, st.kv_k, st.kv_v, st.n_ctx, layer, q, off, pos, h0, h1)
+        }
+    })
+    concat_parts(move parts)
 }
 
 /// Run one token through all layers. The logits are computed separately.

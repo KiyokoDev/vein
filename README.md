@@ -82,15 +82,24 @@ GPU numbers: `--gpu` on an NVIDIA GeForce RTX 4070 Laptop GPU (8 GB), CPU for th
 
 | Test | llama.cpp CPU | vein CPU | vein CPU native | vein GPU |
 |---|---:|---:|---:|---:|
-| pp512 | 132-163 t/s | 33.2-34.1 t/s | 39.1 t/s | 62.6-63.6 t/s |
-| tg128 | 3.5-7.9 t/s | 3.5-4.1 t/s | 3.1 t/s | 11.9-12.3 t/s |
-| pp16 | 53-75 t/s | 24.6-25.1 t/s | | 56.3 t/s |
-| tg8 | 5.3-9.3 t/s | 4.0-4.4 t/s | | 32.5 t/s |
-| Peak RSS (512/128 run) | 3566 MB | 2031 MB | 2031 MB | 2213 MB |
-| Model load | ~0.6 s | 0.31 s | 0.32 s | 0.30 s + 0.34-0.66 s GPU setup |
+| pp512 | 132-163 t/s | 33-43 t/s | 39.1 t/s | 111-113 t/s |
+| tg128 | 3.5-7.9 t/s | 3.5-5.4 t/s | 3.1 t/s | 31.8-32.4 t/s |
+| pp16 | 53-75 t/s | 25-33 t/s | | 101-102 t/s |
+| tg8 | 5.3-9.3 t/s | 4.0-5.6 t/s | | 42-43 t/s |
+| Peak RSS (512/128 run) | 3566 MB | 2031 MB | 2031 MB | 2279 MB |
+| Host RSS after setup | - | 2031 MB | 2031 MB | 202-284 MB |
+| Model load | ~0.6 s | 0.30 s | 0.32 s | 0.30 s + 0.55-0.92 s GPU setup |
 
-GPU setup time is OpenCL kernel compile plus the 1.9 GB weight upload to video memory.
-In `text` mode on a 36-token chat prompt: 61.6 t/s prompt, 30.7 t/s generation.
+GPU setup time is OpenCL kernel compile, the 1.9 GB weight upload to video memory and
+the GPU weight repack. In `text` mode on a 36-token chat prompt: 138 t/s prompt,
+42 t/s generation.
+
+GPU memory: video memory holds the repacked Q4_0 weights and the Q6_K output layer
+(about 1.9 GB) plus about 0.1 GB of activation scratch (sized by the context length).
+Host RAM after setup is 202-284 MB: `compact_for_gpu` copies the embedding table,
+norms, biases and tokenizer data into a smaller buffer and drops the weight bytes from
+host memory. Peak RSS is still about 2.3 GB because `load` reads the whole GGUF file
+before the upload.
 
 Note: numbers move a lot on this laptop between runs (llama-bench itself reported pp512
 from 132 to 163 t/s and tg128 from 3.46 to 7.93 t/s; pp16 from 52.8 to 75.0 t/s).
@@ -106,6 +115,7 @@ History of pp512 on this machine:
 | Batched prompt pass | 28.9 t/s |
 | 4-row x 4-token matmul inner loop | 33.2 t/s (39.1 native) |
 | OpenCL GPU backend | 63.6 t/s |
+| Grouped QKV/gate+up launches, repacked Q4_0 kernels | 111-113 t/s |
 
 ## Notes
 
@@ -123,9 +133,16 @@ History of pp512 on this machine:
 - GPU backend (`gpu.blood`): the Q4_0 matrices and the Q6_K output layer stay in video
   memory (about 1.9 GB). For each matrix product the activation goes to the GPU and the
   result comes back; RMSNorm, RoPE, attention, biases, SiLU and residuals stay on the
-  CPU. Kernels: `q4_gemm` (16 prompt tokens and 64 threads per output row, float4
-  activation loads), `q4_gemv` (one token), `q6_gemv` (output layer). GPU runs gave the
-  same token ids as CPU for all benchmark checks and the same chat answer as `llama-cli`.
+  CPU. At upload, `q4_pack` repacks each Q4_0 matrix on the GPU into (per k-block)
+  contiguous 16-byte quant rows and a 2-byte scale row, so warps read weights with
+  coalesced loads. Kernels: `q4_gemm` (16 prompt tokens per group, one warp per 32
+  rows, float4 activation loads), `q4_gemv` (one token), `q6_gemv` (output layer).
+  Q, K and V share one input upload, one launch group and one read; gate and up do
+  too. GPU runs gave the same token ids as CPU for all benchmark checks and the same
+  chat answer as `llama-cli`.
+- Single-token attention is split over 16 tasks by head (two heads per task) in both
+  CPU and GPU modes. This made tg128 on the CPU 3.8 -> 5.4 t/s and on the GPU
+  12 -> 32 t/s at the same token ids.
 - GPU limits: only NVIDIA OpenCL is tested; AMD/Intel and Apple OpenCL are not tested.
   Attention and norms stay on the CPU, so short prompts and generation still pay host
   transfer and kernel launch costs.
