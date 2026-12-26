@@ -269,59 +269,108 @@ priv fn matmul_range(b: [u8], t: Tensor, x: [f32], n_tok: u64, r0: u64, r1: u64)
     let k = t.cols
     let rows = r1 - r0
     let out: Vec<f32> = Vec.filled(rows * n_tok, 0.0)
-    let w: Vec<f32> = Vec.filled(k, 0.0)
+    let w0: Vec<f32> = Vec.filled(k, 0.0)
+    let w1: Vec<f32> = Vec.filled(k, 0.0)
+    let w2: Vec<f32> = Vec.filled(k, 0.0)
+    let w3: Vec<f32> = Vec.filled(k, 0.0)
     let tb0: u64 = 0
     while tb0 < n_tok {
         let tb1 = std.num.min(n_tok, tb0 + 128)
-        let full = tb0 + ((tb1 - tb0) / 8) * 8
+        let full = tb0 + ((tb1 - tb0) / 4) * 4
         let r: u64 = r0
-        while r < r1 {
-            dequant_row_into(b, t, r, mut w)
-            let row = (r - r0) * n_tok
+        while r + 3 < r1 {
+            dequant_row_into(b, t, r + 0, mut w0)
+            dequant_row_into(b, t, r + 1, mut w1)
+            dequant_row_into(b, t, r + 2, mut w2)
+            dequant_row_into(b, t, r + 3, mut w3)
+            let row0 = (r - r0) * n_tok + 0 * n_tok
+            let row1 = (r - r0) * n_tok + 1 * n_tok
+            let row2 = (r - r0) * n_tok + 2 * n_tok
+            let row3 = (r - r0) * n_tok + 3 * n_tok
             let n0: u64 = tb0
             while n0 < full {
                 let b0 = (n0 + 0) * k
                 let b1 = (n0 + 1) * k
                 let b2 = (n0 + 2) * k
                 let b3 = (n0 + 3) * k
-                let b4 = (n0 + 4) * k
-                let b5 = (n0 + 5) * k
-                let b6 = (n0 + 6) * k
-                let b7 = (n0 + 7) * k
-                let a0 = std.simd.f32x8.splat(0.0)
-                let a1 = std.simd.f32x8.splat(0.0)
-                let a2 = std.simd.f32x8.splat(0.0)
-                let a3 = std.simd.f32x8.splat(0.0)
-                let a4 = std.simd.f32x8.splat(0.0)
-                let a5 = std.simd.f32x8.splat(0.0)
-                let a6 = std.simd.f32x8.splat(0.0)
-                let a7 = std.simd.f32x8.splat(0.0)
+                let a00 = std.simd.f32x8.splat(0.0)
+                let a01 = std.simd.f32x8.splat(0.0)
+                let a02 = std.simd.f32x8.splat(0.0)
+                let a03 = std.simd.f32x8.splat(0.0)
+                let a10 = std.simd.f32x8.splat(0.0)
+                let a11 = std.simd.f32x8.splat(0.0)
+                let a12 = std.simd.f32x8.splat(0.0)
+                let a13 = std.simd.f32x8.splat(0.0)
+                let a20 = std.simd.f32x8.splat(0.0)
+                let a21 = std.simd.f32x8.splat(0.0)
+                let a22 = std.simd.f32x8.splat(0.0)
+                let a23 = std.simd.f32x8.splat(0.0)
+                let a30 = std.simd.f32x8.splat(0.0)
+                let a31 = std.simd.f32x8.splat(0.0)
+                let a32 = std.simd.f32x8.splat(0.0)
+                let a33 = std.simd.f32x8.splat(0.0)
                 let kk: u64 = 0
                 while kk < k {
-                    let wv = std.simd.f32x8.load_slice(w, kk)
-                    a0 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b0 + kk), a0)
-                    a1 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b1 + kk), a1)
-                    a2 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b2 + kk), a2)
-                    a3 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b3 + kk), a3)
-                    a4 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b4 + kk), a4)
-                    a5 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b5 + kk), a5)
-                    a6 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b6 + kk), a6)
-                    a7 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b7 + kk), a7)
+                    let wv0 = std.simd.f32x8.load_slice(w0, kk)
+                    let wv1 = std.simd.f32x8.load_slice(w1, kk)
+                    let wv2 = std.simd.f32x8.load_slice(w2, kk)
+                    let wv3 = std.simd.f32x8.load_slice(w3, kk)
+                    let xv0 = std.simd.f32x8.load_slice(x, b0 + kk)
+                    let xv1 = std.simd.f32x8.load_slice(x, b1 + kk)
+                    let xv2 = std.simd.f32x8.load_slice(x, b2 + kk)
+                    let xv3 = std.simd.f32x8.load_slice(x, b3 + kk)
+                    a00 = std.simd.f32x8.fma(wv0, xv0, a00)
+                    a10 = std.simd.f32x8.fma(wv1, xv0, a10)
+                    a20 = std.simd.f32x8.fma(wv2, xv0, a20)
+                    a30 = std.simd.f32x8.fma(wv3, xv0, a30)
+                    a01 = std.simd.f32x8.fma(wv0, xv1, a01)
+                    a11 = std.simd.f32x8.fma(wv1, xv1, a11)
+                    a21 = std.simd.f32x8.fma(wv2, xv1, a21)
+                    a31 = std.simd.f32x8.fma(wv3, xv1, a31)
+                    a02 = std.simd.f32x8.fma(wv0, xv2, a02)
+                    a12 = std.simd.f32x8.fma(wv1, xv2, a12)
+                    a22 = std.simd.f32x8.fma(wv2, xv2, a22)
+                    a32 = std.simd.f32x8.fma(wv3, xv2, a32)
+                    a03 = std.simd.f32x8.fma(wv0, xv3, a03)
+                    a13 = std.simd.f32x8.fma(wv1, xv3, a13)
+                    a23 = std.simd.f32x8.fma(wv2, xv3, a23)
+                    a33 = std.simd.f32x8.fma(wv3, xv3, a33)
                     kk += 8
                 }
-                out[row + n0 + 0] = std.simd.f32x8.reduce_add(a0)
-                out[row + n0 + 1] = std.simd.f32x8.reduce_add(a1)
-                out[row + n0 + 2] = std.simd.f32x8.reduce_add(a2)
-                out[row + n0 + 3] = std.simd.f32x8.reduce_add(a3)
-                out[row + n0 + 4] = std.simd.f32x8.reduce_add(a4)
-                out[row + n0 + 5] = std.simd.f32x8.reduce_add(a5)
-                out[row + n0 + 6] = std.simd.f32x8.reduce_add(a6)
-                out[row + n0 + 7] = std.simd.f32x8.reduce_add(a7)
-                n0 += 8
+                out[row0 + n0 + 0] = std.simd.f32x8.reduce_add(a00)
+                out[row0 + n0 + 1] = std.simd.f32x8.reduce_add(a01)
+                out[row0 + n0 + 2] = std.simd.f32x8.reduce_add(a02)
+                out[row0 + n0 + 3] = std.simd.f32x8.reduce_add(a03)
+                out[row1 + n0 + 0] = std.simd.f32x8.reduce_add(a10)
+                out[row1 + n0 + 1] = std.simd.f32x8.reduce_add(a11)
+                out[row1 + n0 + 2] = std.simd.f32x8.reduce_add(a12)
+                out[row1 + n0 + 3] = std.simd.f32x8.reduce_add(a13)
+                out[row2 + n0 + 0] = std.simd.f32x8.reduce_add(a20)
+                out[row2 + n0 + 1] = std.simd.f32x8.reduce_add(a21)
+                out[row2 + n0 + 2] = std.simd.f32x8.reduce_add(a22)
+                out[row2 + n0 + 3] = std.simd.f32x8.reduce_add(a23)
+                out[row3 + n0 + 0] = std.simd.f32x8.reduce_add(a30)
+                out[row3 + n0 + 1] = std.simd.f32x8.reduce_add(a31)
+                out[row3 + n0 + 2] = std.simd.f32x8.reduce_add(a32)
+                out[row3 + n0 + 3] = std.simd.f32x8.reduce_add(a33)
+                n0 += 4
             }
             let n: u64 = full
             while n < tb1 {
-                out[row + n] = dot_at(w, 0, x, n * k, k)
+                out[row0 + n] = dot_at(w0, 0, x, n * k, k)
+                out[row1 + n] = dot_at(w1, 0, x, n * k, k)
+                out[row2 + n] = dot_at(w2, 0, x, n * k, k)
+                out[row3 + n] = dot_at(w3, 0, x, n * k, k)
+                n += 1
+            }
+            r += 4
+        }
+        while r < r1 {
+            dequant_row_into(b, t, r, mut w0)
+            let row = (r - r0) * n_tok
+            let n: u64 = tb0
+            while n < tb1 {
+                out[row + n] = dot_at(w0, 0, x, n * k, k)
                 n += 1
             }
             r += 1
@@ -330,7 +379,6 @@ priv fn matmul_range(b: [u8], t: Tensor, x: [f32], n_tok: u64, r0: u64, r1: u64)
     }
     out
 }
-
 pub fn empty_f32() -> Vec<f32> {
     []
 }
