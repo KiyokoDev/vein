@@ -5,12 +5,14 @@ It runs Qwen2.5-3B-Instruct (q4_0) GGUF files on the CPU and has no C or C++ cod
 
 ## Features
 
-- GGUF v3 reader for Qwen2 GGUF files.
+- GGUF v3 reader for Qwen2 GGUF files, including the tokenizer vocabulary.
+- Byte-level BPE tokenizer (GPT-2 style) loaded from the GGUF file, with a Qwen2-style
+  pre-tokenizer and special-token handling.
 - Qwen2 forward pass: RMSNorm, RoPE, grouped-query attention with KV cache, SwiGLU MLP.
 - Quantized kernels for Q4_0, Q6_K and F32, using SIMD `f32x8`.
 - Threaded matrix-vector and matrix-matrix products.
 - Batched prompt pass: all prompt tokens run through each layer at once.
-- CLI with a token-id benchmark and greedy token-id generation.
+- CLI with text prompts, greedy generation, a token-id benchmark and a tokenizer mode.
 
 ## Requirements
 
@@ -22,30 +24,42 @@ It runs Qwen2.5-3B-Instruct (q4_0) GGUF files on the CPU and has no C or C++ cod
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood build -o ../bin/llm-engine
+blood build -o ../bin/vein
+```
+
+For the fastest prompt speed on a recent x86-64 CPU (uses the CPU's own instruction set):
+
+```sh
+BLOOD_CPU=native blood build -o ../bin/vein-native
 ```
 
 ## Run
 
 ```sh
-# Benchmark: 512 prompt tokens, 128 generated tokens
-./bin/llm-engine models/qwen2.5-3b-instruct-q4_0.gguf bench 512 128
+# Chat: Qwen2.5 chat template, greedy decoding (stops at <|im_end|>)
+./bin/vein models/qwen2.5-3b-instruct-q4_0.gguf text "What is the capital of France?" 64
 
-# Greedy generation from prompt token ids (the last argument is the token count)
-./bin/llm-engine models/qwen2.5-3b-instruct-q4_0.gguf ids 12522 5193 264 882 11 1052 572 264 12
+# Raw completion from text, no chat template
+./bin/vein models/qwen2.5-3b-instruct-q4_0.gguf raw "Once upon a time, there was a" 32
+
+# Tokenize text and show ids plus the decoded round trip
+./bin/vein models/qwen2.5-3b-instruct-q4_0.gguf tok "Hello, world! It's 2+2=4."
+
+# Token-id benchmark: 512 prompt tokens, 128 generated tokens
+./bin/vein models/qwen2.5-3b-instruct-q4_0.gguf bench 512 128
+
+# Greedy generation from token ids (the last argument is the token count)
+./bin/vein models/qwen2.5-3b-instruct-q4_0.gguf ids 12522 5193 264 882 11 1052 572 264 12
 ```
 
-The engine works with token ids only. It does not have a text tokenizer yet.
-
-Output of `bench`:
+Example output of `text`:
 
 ```
-gen_ids:8 341 220 442 2038 1588 198 630 888 536 4697 341 262 584 1099 737
-load_s=0.33
-pp512_tps=28.95 (17.68 s)
-tg128_tps=4.06 (31.51 s)
-peak_rss_mb=2030
+prompt_tokens=36 tokenize_s=0.02 pp_tps=30.99 tg_tps=4.37
+The capital of France is Paris.
 ```
+
+The tokenizer load takes about 0.04 s and only happens in `tok`, `text` and `raw` modes.
 
 ## Benchmarks
 
@@ -54,36 +68,51 @@ Model: Qwen2.5-3B-Instruct q4_0 (1.86 GiB).
 llama.cpp reference: `llama-bench` build 13368, `-ngl 0 -t 16`.
 Each test runs alone (no other heavy work on the machine).
 
-| Test | llama.cpp | vein | Ratio |
+| Test | llama.cpp | vein (default build) | vein (`BLOOD_CPU=native`) |
 |---|---:|---:|---:|
-| pp512 | 162.71 t/s | 28.95 t/s | 5.6x slower |
-| tg128 | 3.46 t/s | 4.06 t/s | 0.85x (vein faster) |
-| pp16 | 52.78 t/s | 25.0-25.8 t/s | ~2.1x slower |
-| tg8 | 5.26 t/s | 5.12-5.20 t/s | ~1.02x slower |
-| Peak RSS (512/128 run) | 3565.8 MB | 2031.1 MB | 1.76x less |
-| Model load | ~0.6 s | 0.33 s | |
+| pp512 | 132-163 t/s | 33.2 t/s | 39.1 t/s |
+| tg128 | 3.5-7.9 t/s | 3.5-4.1 t/s | 3.1 t/s |
+| pp16 | 53-75 t/s | 24.6-25.1 t/s | |
+| tg8 | 5.3-9.3 t/s | 4.0-4.4 t/s | |
+| Peak RSS (512/128 run) | 3566 MB | 2031 MB | 2031 MB |
+| Model load | ~0.6 s | 0.31 s | 0.32 s |
 
-Note: llama.cpp numbers move a lot on this laptop between runs
-(pp16 was 52.8 to 74.8 t/s, tg128 was 3.46 to 4.31 t/s).
+Note: numbers move a lot on this laptop between runs (llama-bench itself reported pp512
+from 132 to 163 t/s and tg128 from 3.46 to 7.93 t/s; pp16 from 52.8 to 75.0 t/s).
+The table shows the range seen over the benchmark runs.
 
-llama.cpp with 1 CPU thread: pp512 28.11 t/s, tg128 11.78 t/s.
-vein with the batched prompt pass has the same pp512 speed as llama.cpp with 1 thread.
+llama.cpp with 1 CPU thread: pp512 28.1-28.3 t/s, tg128 11.8-12.0 t/s.
 
-History: before the batched prompt pass, vein ran pp512 at 6.23 t/s and tg128 at
-4.05 t/s, with 1956 MB peak RSS. The batch pass made pp512 4.65x faster.
+History of pp512 on this machine:
+
+| Version | pp512 |
+|---|---:|
+| One token at a time (no batch) | 6.2 t/s |
+| Batched prompt pass | 28.9 t/s |
+| 4-row x 4-token matmul inner loop | 33.2 t/s (39.1 native) |
 
 ## Notes
 
-- Prompt processing is fast because `matmul` dequantizes each weight row once per
-  128-token block and multiplies it against groups of 8 tokens with SIMD fma.
+- Prompt processing: `matmul` dequantizes each weight row once per 128-token block, then
+  multiplies 4 weight rows against 4 tokens at a time with SIMD fma. This reuses each
+  loaded vector across 4 fma and cuts the number of bounds-checked slice loads per fma.
   Attention for prompt tokens is split over 16 tasks by token range.
 - Generation is one token at a time with `matvec`, split over 16 tasks by row.
-- The main gap to llama.cpp on prompt processing is that every SIMD slice load in
-  Blood checks bounds, so each 8-wide fma carries several extra instructions.
-  llama.cpp uses unchecked int8 kernels and repacked weights.
-- Qwen2 output matched llama.cpp on greedy checks with three prompts. One prompt
-  ("The capital of France is") is a near-tie and gives a different second token
-  than llama-cli; the numpy reference agrees with vein.
+- The main gap to llama.cpp on prompt processing is that every SIMD slice load in Blood
+  checks bounds, so each vector load carries several extra instructions. llama.cpp uses
+  unchecked int8 kernels and repacked weights.
+- An int8 activation path (`u8x16.usdot` on Q4_0 nibbles) was tried and was slower than
+  the f32 kernel on the default x86-64-v3 build (15.9 t/s vs 28.9 t/s pp512), because
+  the dot intrinsic is emulated without AVX-VNNI and per-block scaling adds scalar work.
+- Tokenizer checks: ids match `llama-tokenize` exactly for plain text, punctuation,
+  digits, contractions, multiple spaces, newlines, special tokens and the Qwen2.5 chat
+  template. Greedy chat output matches `llama-cli` for "What is the capital of France?"
+  ('The capital of France is Paris.').
+- The pre-tokenizer is an ASCII approximation of the Qwen2 regex: non-ASCII bytes are
+  treated as letters. This is not checked against the full Unicode regex.
+- Greedy output on token-id prompts matched llama.cpp earlier; one near-tie prompt
+  ("The capital of France is" as raw completion) gives a different second token than
+  llama-cli, and a numpy reference agrees with vein.
 
 ## License
 
