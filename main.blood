@@ -37,15 +37,28 @@ priv fn push_ids(mut s: str, title: str, ids: [u64], n: u64) {
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     provide { std.tasks.PoolTasks } {
-        run()
+        provide { llm.OpenCl } {
+            run()
+        }
     }
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, OpenCl } {
     try {
-        let args = std.os.args()
+        let raw_args = std.os.args()
+        let use_gpu = false
+        let args: Vec<str> = Vec.with_capacity(raw_args.len())
+        let ai: u64 = 0
+        while ai < raw_args.len() {
+            if raw_args[ai] == "--gpu" {
+                use_gpu = true
+            } else {
+                args.push(raw_args[ai].clone())
+            }
+            ai += 1
+        }
         if args.len() < 2 {
-            std.sys.Stdio.eprintln("usage: llm <model.gguf> bench <n_prompt> <n_gen> | ids <id...> <n_gen> | tok <text> | text <prompt> [n_gen] | raw <text> [n_gen]")
+            std.sys.Stdio.eprintln("usage: llm <model.gguf> [--gpu] bench <n_prompt> <n_gen> | ids <id...> <n_gen> | tok <text> | text <prompt> [n_gen] | raw <text> [n_gen]")
             return 2
         }
         let t_load = std.perf.now_ns()
@@ -63,9 +76,24 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
                 prompt_ids.push(785 + (i % 1000))
                 i += 1
             }
+            let t_gpu = std.perf.now_ns()
+            let g: Option<Gpu> = if use_gpu {
+                .Some(gpu_init(m, n_prompt + n_gen + 4)?)
+            } else {
+                .None
+            }
+            let gpu_s = (std.perf.now_ns() - t_gpu).to_f64() / 1_000_000_000.0
             let t_pp = std.perf.now_ns()
-            forward_batch(m, mut st, prompt_ids, n_prompt)
-            let next = argmax(logits(m, st))
+            if g is .Some(gv) {
+                gpu_forward_batch(m, mut st, gv, prompt_ids, n_prompt)?
+            } else {
+                forward_batch(m, mut st, prompt_ids, n_prompt)
+            }
+            let next = if g is .Some(gv) {
+                argmax(gpu_logits(m, st, gv)?)
+            } else {
+                argmax(logits(m, st))
+            }
             let pp_ns = std.perf.now_ns() - t_pp
             // Generation: greedy, one token at a time.
             let gen: Vec<u64> = with_capacity_gen(n_gen)
@@ -73,8 +101,13 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             i = 0
             while i < n_gen {
                 gen.push(next)
-                forward(m, mut st, next)
-                next = argmax(logits(m, st))
+                if g is .Some(gv) {
+                    gpu_forward(m, mut st, gv, next)?
+                    next = argmax(gpu_logits(m, st, gv)?)
+                } else {
+                    forward(m, mut st, next)
+                    next = argmax(logits(m, st))
+                }
                 i += 1
             }
             let tg_ns = std.perf.now_ns() - t_tg
@@ -82,6 +115,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             let tg_s = tg_ns.to_f64() / 1_000_000_000.0
             let out = ""
             push_ids(mut out, "gen_ids:", gen, 16)
+            if g is .Some(gv) {
+                out.push("gpu=${gv.device} gpu_s=${fmt2(gpu_s)}\n")
+            }
             out.push("load_s=${fmt2(load_s)}\n")
             out.push("pp${n_prompt}_tps=${fmt2(n_prompt.to_f64() / pp_s)} (${fmt2(pp_s)} s)\n")
             out.push("tg${n_gen}_tps=${fmt2(n_gen.to_f64() / tg_s)} (${fmt2(tg_s)} s)\n")
@@ -126,9 +162,24 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             let prompt_ids = encode(tk, prompt)
             let tok_s = (std.perf.now_ns() - t_tok).to_f64() / 1_000_000_000.0
             let st = new_state(m, prompt_ids.len() + n_gen + 4)
+            let t_gpu = std.perf.now_ns()
+            let g: Option<Gpu> = if use_gpu {
+                .Some(gpu_init(m, prompt_ids.len() + n_gen + 4)?)
+            } else {
+                .None
+            }
+            let gpu_s = (std.perf.now_ns() - t_gpu).to_f64() / 1_000_000_000.0
             let t_pp = std.perf.now_ns()
-            forward_batch(m, mut st, prompt_ids, prompt_ids.len())
-            let next = argmax(logits(m, st))
+            if g is .Some(gv) {
+                gpu_forward_batch(m, mut st, gv, prompt_ids, prompt_ids.len())?
+            } else {
+                forward_batch(m, mut st, prompt_ids, prompt_ids.len())
+            }
+            let next = if g is .Some(gv) {
+                argmax(gpu_logits(m, st, gv)?)
+            } else {
+                argmax(logits(m, st))
+            }
             let pp_ns = std.perf.now_ns() - t_pp
             let gen: Vec<u64> = with_capacity_gen(n_gen)
             let t_tg = std.perf.now_ns()
@@ -139,15 +190,25 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
                     stop = true
                 } else {
                     gen.push(next)
-                    forward(m, mut st, next)
-                    next = argmax(logits(m, st))
+                    if g is .Some(gv) {
+                        gpu_forward(m, mut st, gv, next)?
+                        next = argmax(gpu_logits(m, st, gv)?)
+                    } else {
+                        forward(m, mut st, next)
+                        next = argmax(logits(m, st))
+                    }
                     i += 1
                 }
             }
             let tg_ns = std.perf.now_ns() - t_tg
             let bytes = decode(tk, gen)
             let text = std.text.from_utf8_lossy(bytes)
-            let msg = "prompt_tokens=${prompt_ids.len()} tokenize_s=${fmt2(tok_s)} pp_tps=${fmt2(prompt_ids.len().to_f64() / (pp_ns.to_f64() / 1_000_000_000.0))} tg_tps=${fmt2(gen.len().to_f64() / (tg_ns.to_f64() / 1_000_000_000.0))}\n"
+            let gmsg = if g is .Some(gv) {
+                "gpu=${gv.device} gpu_s=${fmt2(gpu_s)} "
+            } else {
+                ""
+            }
+            let msg = "${gmsg}prompt_tokens=${prompt_ids.len()} tokenize_s=${fmt2(tok_s)} pp_tps=${fmt2(prompt_ids.len().to_f64() / (pp_ns.to_f64() / 1_000_000_000.0))} tg_tps=${fmt2(gen.len().to_f64() / (tg_ns.to_f64() / 1_000_000_000.0))}\n"
             std.sys.Stdio.write_out(msg)?
             std.sys.Stdio.write_out(text)?
             std.sys.Stdio.write_out("\n")?
@@ -161,14 +222,32 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
                 prompt_ids.push(std.num.parse_u64(args[i])?)
                 i += 1
             }
-            forward_batch(m, mut st, prompt_ids, prompt_ids.len())
+            let g: Option<Gpu> = if use_gpu {
+                .Some(gpu_init(m, args.len() - 1 + n_gen + 4)?)
+            } else {
+                .None
+            }
+            if g is .Some(gv) {
+                gpu_forward_batch(m, mut st, gv, prompt_ids, prompt_ids.len())?
+            } else {
+                forward_batch(m, mut st, prompt_ids, prompt_ids.len())
+            }
             let out: Vec<u64> = with_capacity_gen(n_gen)
-            let next = argmax(logits(m, st))
+            let next = if g is .Some(gv) {
+                argmax(gpu_logits(m, st, gv)?)
+            } else {
+                argmax(logits(m, st))
+            }
             let k: u64 = 0
             while k < n_gen {
                 out.push(next)
-                forward(m, mut st, next)
-                next = argmax(logits(m, st))
+                if g is .Some(gv) {
+                    gpu_forward(m, mut st, gv, next)?
+                    next = argmax(gpu_logits(m, st, gv)?)
+                } else {
+                    forward(m, mut st, next)
+                    next = argmax(logits(m, st))
+                }
                 k += 1
             }
             let s = ""
