@@ -1,0 +1,174 @@
+/// Qwen2 forward pass: RMSNorm, RoPE, grouped-query attention, SwiGLU MLP.
+namespace llm
+
+pub struct State {
+    n_ctx: u64,
+    pos: u64,
+    kv_k: Vec<f32>,
+    kv_v: Vec<f32>,
+    x: Vec<f32>,
+    att: Vec<f32>,
+    scores: Vec<f32>,
+    inv_freq: Vec<f64>,
+}
+
+pub fn new_state(m: Model, n_ctx: u64) -> State {
+    let kv_dim = m.n_kv * m.head_dim
+    let half = m.head_dim / 2
+    let inv_freq: Vec<f64> = Vec.with_capacity(half)
+    let i: u64 = 0
+    while i < half {
+        let exponent = -2.0 * i.to_f64() / m.head_dim.to_f64()
+        inv_freq.push(std.f64.pow(m.rope_base, exponent))
+        i += 1
+    }
+    State {
+        n_ctx: n_ctx,
+        pos: 0,
+        kv_k: Vec.filled(m.n_layers * n_ctx * kv_dim, 0.0),
+        kv_v: Vec.filled(m.n_layers * n_ctx * kv_dim, 0.0),
+        x: Vec.filled(m.n_embd, 0.0),
+        att: Vec.filled(m.n_embd, 0.0),
+        scores: Vec.filled(n_ctx, 0.0),
+        inv_freq: inv_freq,
+    }
+}
+
+priv fn dot_at(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < n {
+        let va = std.simd.f32x8.load_slice(a, aoff + i)
+        let vb = std.simd.f32x8.load_slice(b, boff + i)
+        acc = std.simd.f32x8.fma(va, vb, acc)
+        i += 8
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// Attention for one layer at the current position; K and V are already in the cache.
+priv fn attention(m: Model, mut st: State, layer: u64, q: [f32]) -> Vec<f32> {
+    let hd = m.head_dim
+    let kv_dim = m.n_kv * hd
+    let group = m.n_head / m.n_kv
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let layer_off = layer * st.n_ctx * kv_dim
+    let out: Vec<f32> = Vec.filled(m.n_embd, 0.0)
+    let h: u64 = 0
+    while h < m.n_head {
+        let kvh = h / group
+        let qoff = h * hd
+        let kbase_h = kvh * hd
+        let maxv: f32 = -1.0e30
+        let t: u64 = 0
+        while t <= st.pos {
+            let kbase = layer_off + t * kv_dim + kbase_h
+            let s = dot_at(q, qoff, st.kv_k, kbase, hd) * scale
+            st.scores[t] = s
+            if s > maxv {
+                maxv = s
+            }
+            t += 1
+        }
+        let sum: f32 = 0.0
+        t = 0
+        while t <= st.pos {
+            let e = std.f32.exp(st.scores[t] - maxv)
+            st.scores[t] = e
+            sum += e
+            t += 1
+        }
+        let inv = 1.0 / sum
+        let d: u64 = 0
+        while d < hd {
+            let acc: f32 = 0.0
+            t = 0
+            while t <= st.pos {
+                let vv = st.kv_v[layer_off + t * kv_dim + kbase_h + d]
+                acc += st.scores[t] * vv
+                t += 1
+            }
+            out[qoff + d] = acc * inv
+            d += 1
+        }
+        h += 1
+    }
+    out
+}
+
+/// Run one token through all layers. The logits are computed separately.
+pub fn forward(m: Model, mut st: State, token: u64) needs { std.tasks.Tasks } {
+    let nl = m.n_layers
+    let kv_dim = m.n_kv * m.head_dim
+    st.x = dequant_row(m.bytes, m.tensors[nl * PER_LAYER], token)
+    let layer: u64 = 0
+    while layer < nl {
+        let base = layer * PER_LAYER
+        let h = rmsnorm(m.bytes, m.tensors[base + T_ATTN_NORM], st.x, m.eps)
+
+        let qv = matvec(m.bytes, m.tensors[base + T_Q], h)
+        add_bias(m.bytes, m.tensors[base + T_Q_BIAS], mut qv)
+        rope(mut qv, m.n_head, st.pos, st.inv_freq, m.head_dim)
+
+        let kvv = matvec(m.bytes, m.tensors[base + T_K], h)
+        add_bias(m.bytes, m.tensors[base + T_K_BIAS], mut kvv)
+        rope(mut kvv, m.n_kv, st.pos, st.inv_freq, m.head_dim)
+
+        let vv = matvec(m.bytes, m.tensors[base + T_V], h)
+        add_bias(m.bytes, m.tensors[base + T_V_BIAS], mut vv)
+
+        let cache_off = (layer * st.n_ctx + st.pos) * kv_dim
+        let i: u64 = 0
+        while i < kv_dim {
+            st.kv_k[cache_off + i] = kvv[i]
+            st.kv_v[cache_off + i] = vv[i]
+            i += 1
+        }
+
+        let att = attention(m, mut st, layer, qv)
+        let o = matvec(m.bytes, m.tensors[base + T_O], att)
+        i = 0
+        while i < m.n_embd {
+            st.x[i] += o[i]
+            i += 1
+        }
+
+        let h2 = rmsnorm(m.bytes, m.tensors[base + T_FFN_NORM], st.x, m.eps)
+        let gate = matvec(m.bytes, m.tensors[base + T_GATE], h2)
+        let up = matvec(m.bytes, m.tensors[base + T_UP], h2)
+        i = 0
+        while i < m.n_ff {
+            let g = gate[i]
+            gate[i] = g / (1.0 + std.f32.exp(-g)) * up[i]
+            i += 1
+        }
+        let down = matvec(m.bytes, m.tensors[base + T_DOWN], gate)
+        i = 0
+        while i < m.n_embd {
+            st.x[i] += down[i]
+            i += 1
+        }
+        layer += 1
+    }
+    st.pos += 1
+}
+
+/// Final norm and output projection for the current position.
+pub fn logits(m: Model, st: State) -> Vec<f32> needs { std.tasks.Tasks } {
+    let h = rmsnorm(m.bytes, m.tensors[m.n_layers * PER_LAYER + 1], st.x, m.eps)
+    matvec(m.bytes, m.tensors[m.n_layers * PER_LAYER + 2], h)
+}
+
+pub fn argmax(v: [f32]) -> u64 {
+    let best: u64 = 0
+    let bestv: f32 = v[0]
+    let i: u64 = 1
+    while i < v.len() {
+        if v[i] > bestv {
+            bestv = v[i]
+            best = i
+        }
+        i += 1
+    }
+    best
+}
