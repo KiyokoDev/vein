@@ -1,0 +1,146 @@
+/// Small LLM engine for the Qwen2.5-3B-Instruct q4_0 GGUF file.
+/// Usage: llm <model.gguf> <mode> ...   where mode is `bench` or `ids`.
+///   bench <n_prompt> <n_gen>   token-id benchmark (prompt ids 785,786,...; greedy gen)
+///   ids <id> [id...] <n_gen>   greedy generation from given prompt token ids
+namespace llm
+
+priv fn peak_rss_mb() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in text.lines() {
+        if line.starts_with("VmHWM:") {
+            let rest = line[6..].trim()
+            let num: u64 = 0
+            let i: u64 = 0
+            while i < rest.len() && rest.byte(i) >= '0' && rest.byte(i) <= '9' {
+                num = num * 10 + (rest.byte(i) - '0').to_u64()
+                i += 1
+            }
+            return num / 1024
+        }
+    }
+    0
+}
+
+priv fn push_ids(mut s: str, title: str, ids: [u64], n: u64) {
+    s.push(title)
+    let count = std.num.min(ids.len(), n)
+    let i: u64 = 0
+    while i < count {
+        if i > 0 {
+            s.push(" ")
+        }
+        s.push_u64(ids[i])
+        i += 1
+    }
+    s.push("\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        run()
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: llm <model.gguf> bench <n_prompt> <n_gen> | ids <id...> <n_gen>")
+            return 2
+        }
+        let t_load = std.perf.now_ns()
+        let m = load(args[0])?
+        let load_s = (std.perf.now_ns() - t_load).to_f64() / 1_000_000_000.0
+        let mode = args[1]
+        if mode == "bench" {
+            let n_prompt: u64 = if args.len() > 2 { std.num.parse_u64(args[2])? } else { 16 }
+            let n_gen: u64 = if args.len() > 3 { std.num.parse_u64(args[3])? } else { 8 }
+            let st = new_state(m, n_prompt + n_gen + 4)
+            let t_pp = std.perf.now_ns()
+            let i: u64 = 0
+            while i < n_prompt {
+                forward(m, mut st, 785 + (i % 1000))
+                i += 1
+            }
+            let next = argmax(logits(m, st))
+            let pp_ns = std.perf.now_ns() - t_pp
+            // Generation: greedy, one token at a time.
+            let gen: Vec<u64> = with_capacity_gen(n_gen)
+            let t_tg = std.perf.now_ns()
+            i = 0
+            while i < n_gen {
+                gen.push(next)
+                forward(m, mut st, next)
+                next = argmax(logits(m, st))
+                i += 1
+            }
+            let tg_ns = std.perf.now_ns() - t_tg
+            let pp_s = pp_ns.to_f64() / 1_000_000_000.0
+            let tg_s = tg_ns.to_f64() / 1_000_000_000.0
+            let out = ""
+            push_ids(mut out, "gen_ids:", gen, 16)
+            out.push("load_s=${fmt2(load_s)}\n")
+            out.push("pp${n_prompt}_tps=${fmt2(n_prompt.to_f64() / pp_s)} (${fmt2(pp_s)} s)\n")
+            out.push("tg${n_gen}_tps=${fmt2(n_gen.to_f64() / tg_s)} (${fmt2(tg_s)} s)\n")
+            let rss = peak_rss_mb()
+            out.push("peak_rss_mb=$rss\n")
+            std.sys.Stdio.write_out(out)?
+        } else if mode == "ids" {
+            // ids <id> [id...] <n_gen>: all args but the last are prompt ids.
+            let n_gen: u64 = std.num.parse_u64(args[args.len() - 1])?
+            let st = new_state(m, args.len() - 1 + n_gen + 4)
+            let i: u64 = 2
+            while i + 1 < args.len() {
+                forward(m, mut st, std.num.parse_u64(args[i])?)
+                i += 1
+            }
+            let out: Vec<u64> = with_capacity_gen(n_gen)
+            let next = argmax(logits(m, st))
+            let k: u64 = 0
+            while k < n_gen {
+                out.push(next)
+                forward(m, mut st, next)
+                next = argmax(logits(m, st))
+                k += 1
+            }
+            let s = ""
+            push_ids(mut s, "gen_ids:", out, 64)
+            std.sys.Stdio.write_out(s)?
+        } else {
+            std.sys.Stdio.eprintln("unknown mode: $mode")
+            return 2
+        }
+        0
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("I/O error: $p")
+            1
+        },
+        Error { msg } => {
+            std.sys.Stdio.eprintln("model error: $msg")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bad number")
+            2
+        },
+        std.Overflow {} => 2,
+    }
+}
+
+priv fn fmt2(x: f64) -> str {
+    let t = (x * 100.0 + 0.5).to_u64()
+    let frac = t % 100
+    "${t / 100}.${if frac < 10 { "0" } else { "" }}$frac"
+}
+
+priv fn with_capacity_gen(n: u64) -> Vec<u64> {
+    Vec.with_capacity(n)
+}
+
+test "gguf metadata and Q4_0 dequant" {
+    // A hand-made GGUF header is too large for a unit test; the real check is running
+    // the engine on the model. Here we only check the Q4_0 table and helpers.
+    assert Q4[0] == -8.0
+    assert Q4[15] == 7.0
+}
