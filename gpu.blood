@@ -15,8 +15,10 @@ extern service OpenCl {
     fn clCreateBuffer(ctx: u64, flags: u64, size: u64, host: u64, @ptr err: [i32]) -> u64 = "clCreateBuffer"
     fn clSetKernelArgU64(kernel: u64, idx: u32, size: u64, @ptr v: [u64]) -> i32 = "clSetKernelArg"
     fn clSetKernelArgU32(kernel: u64, idx: u32, size: u64, @ptr v: [u32]) -> i32 = "clSetKernelArg"
+    fn clSetKernelArgF32(kernel: u64, idx: u32, size: u64, @ptr v: [f32]) -> i32 = "clSetKernelArg"
     fn clEnqueueWriteBufferU8(q: u64, buf: u64, blocking: u32, off: u64, size: u64, @ptr data: [u8], nev: u32, ev: u64, out_ev: u64) -> i32 = "clEnqueueWriteBuffer"
     fn clEnqueueWriteBufferF32(q: u64, buf: u64, blocking: u32, off: u64, size: u64, @ptr data: [f32], nev: u32, ev: u64, out_ev: u64) -> i32 = "clEnqueueWriteBuffer"
+    fn clEnqueueWriteBufferF64(q: u64, buf: u64, blocking: u32, off: u64, size: u64, @ptr data: [f64], nev: u32, ev: u64, out_ev: u64) -> i32 = "clEnqueueWriteBuffer"
     fn clEnqueueReadBufferF32(q: u64, buf: u64, blocking: u32, off: u64, size: u64, @ptr data: [f32], nev: u32, ev: u64, out_ev: u64) -> i32 = "clEnqueueReadBuffer"
     fn clEnqueueNDRangeKernel(q: u64, k: u64, dim: u32, @ptr goff: Option<[u64]>, @ptr gsize: [u64], @ptr lsize: [u64], nev: u32, ev: u64, out_ev: u64) -> i32 = "clEnqueueNDRangeKernel"
     fn clFinish(q: u64) -> i32 = "clFinish"
@@ -27,12 +29,14 @@ extern service OpenCl {
     fn clReleaseContext(c: u64) -> i32 = "clReleaseContext"
 }
 
-const KERNEL_SOURCE_C: std.ffi.CStr = c"inline float f16f(uint h) {
+const KERNEL_SOURCE_C: std.ffi.CStr = c"#pragma OPENCL EXTENSION cl_khr_fp64 : enable
+inline float f16f(uint h) {
     uint s = (h >> 15u) & 1u; uint e = (h >> 10u) & 31u; uint m = h & 1023u;
     if (e == 0u) { if (m == 0u) return s ? -0.0f : 0.0f; float v = (float)m * (1.0f / 16777216.0f); return s ? -v : v; }
     if (e == 31u) return as_float((s << 31) | 0x7F800000u | (m << 13));
     return as_float((s << 31) | ((e + 112u) << 23) | (m << 13));
 }
+
 __kernel void q4_pack(__global const uchar* src, __global uchar* dst, const uint blocks, const uint r_base, const uint rc, const uint rows) {
     ulong i = (ulong)get_global_id(0);
     ulong total = (ulong)rc * (ulong)blocks;
@@ -46,25 +50,54 @@ __kernel void q4_pack(__global const uchar* src, __global uchar* dst, const uint
     __global ushort* d = (__global ushort*)(dst + (ulong)rows * (ulong)blocks * 16ul);
     d[idx] = (ushort)s[0] | ((ushort)s[1] << 8);
 }
+
+__kernel void q6_pack(__global const uchar* src, __global uchar* dst, const uint blocks, const uint r_base, const uint rc, const uint rows) {
+    ulong i = (ulong)get_global_id(0);
+    ulong total = (ulong)rc * (ulong)blocks;
+    if (i >= total) return;
+    uint lr = (uint)(i % (ulong)rc);
+    uint b = (uint)(i / (ulong)rc);
+    uint r = r_base + lr;
+    __global const uchar* s = src + ((ulong)lr * (ulong)blocks + (ulong)b) * 210ul;
+    ulong nblocks = (ulong)rows * (ulong)blocks;
+    __global uchar* ql = dst;
+    __global uchar* qh = dst + nblocks * 128ul;
+    __global uchar* sc = dst + nblocks * 192ul;
+    __global uchar* dd = dst + nblocks * 208ul;
+    for (int j = 0; j < 8; j++) {
+        ulong off = ((ulong)(b * 8u + (uint)j) * (ulong)rows + (ulong)r) * 16ul;
+        for (int k = 0; k < 16; k++) ql[off + (ulong)k] = s[j * 16 + k];
+    }
+    for (int j = 0; j < 4; j++) {
+        ulong off = ((ulong)(b * 4u + (uint)j) * (ulong)rows + (ulong)r) * 16ul;
+        for (int k = 0; k < 16; k++) qh[off + (ulong)k] = s[128 + j * 16 + k];
+    }
+    ulong sidx = (ulong)b * (ulong)rows + (ulong)r;
+    for (int k = 0; k < 16; k++) sc[sidx * 16ul + (ulong)k] = s[192 + k];
+    dd[sidx * 2ul] = s[208];
+    dd[sidx * 2ul + 1ul] = s[209];
+}
+
 #define QT 16
-__kernel void q4_gemm(__global const uchar* w, __global const float* x, __global float* y, const uint k, const uint rows, const uint nt, const uint yoff) {
+__kernel void q4_gemm(__global const uchar* w, __global const float* x, __global float* y, const uint k, const uint rows, const uint trows, const uint rbase, const uint nt, const uint yoff) {
     uint lane = get_local_id(0) & 31u;
     uint warp = get_local_id(0) >> 5;
     uint r0 = get_group_id(0) * 32u;
-    uint r = r0 + lane;
+    uint rl = r0 + lane;
     uint tid = get_local_id(0);
     uint tg = get_group_id(1);
     uint t0 = tg * QT;
     uint tcount = nt - t0; if (tcount > QT) tcount = QT;
     uint blocks = k >> 5;
-    ulong total = (ulong)rows * (ulong)blocks;
+    ulong total = (ulong)trows * (ulong)blocks;
     __global const ushort* ds = (__global const ushort*)(w + total * 16ul);
     float acc[QT];
     #pragma unroll
     for (int t = 0; t < QT; t++) acc[t] = 0.0f;
-    if (r < rows) {
+    if (rl < rows) {
+        uint r = rbase + rl;
         for (uint b = warp; b < blocks; b += 4u) {
-            ulong idx = (ulong)b * rows + r;
+            ulong idx = (ulong)b * (ulong)trows + (ulong)r;
             uchar16 q = *(__global const uchar16*)(w + idx * 16ul);
             float d = f16f((uint)ds[idx]);
             float wv[32];
@@ -99,24 +132,25 @@ __kernel void q4_gemm(__global const uchar* w, __global const float* x, __global
         int rr = o & 31;
         if ((uint)t < tcount && r0 + (uint)rr < rows) {
             float s = red[t][0][rr] + red[t][1][rr] + red[t][2][rr] + red[t][3][rr];
-            y[(ulong)yoff + (ulong)(t0 + (uint)t) * rows + (r0 + (uint)rr)] = s;
+            y[(ulong)yoff + (ulong)(t0 + (uint)t) * (ulong)rows + (ulong)(r0 + (uint)rr)] = s;
         }
     }
 }
 
 #define QVW 128
-__kernel void q4_gemv(__global const uchar* w, __global const float* x, __global float* y, const uint k, const uint rows, const uint yoff) {
+__kernel void q4_gemv(__global const uchar* w, __global const float* x, __global float* y, const uint k, const uint rows, const uint trows, const uint rbase, const uint yoff) {
     uint lane = get_local_id(0) & 31u;
     uint warp = get_local_id(0) >> 5;
     uint r0 = get_group_id(0) * 32u;
-    uint r = r0 + lane;
+    uint rl = r0 + lane;
     uint blocks = k >> 5;
-    ulong total = (ulong)rows * (ulong)blocks;
+    ulong total = (ulong)trows * (ulong)blocks;
     __global const ushort* ds = (__global const ushort*)(w + total * 16ul);
     float acc = 0.0f;
-    if (r < rows) {
+    if (rl < rows) {
+        uint r = rbase + rl;
         for (uint b = warp; b < blocks; b += 4u) {
-            ulong idx = (ulong)b * rows + r;
+            ulong idx = (ulong)b * (ulong)trows + (ulong)r;
             uchar16 q = *(__global const uchar16*)(w + idx * 16ul);
             float d = f16f((uint)ds[idx]);
             float wv[32];
@@ -139,52 +173,186 @@ __kernel void q4_gemv(__global const uchar* w, __global const float* x, __global
     __local float red[4][32];
     red[warp][lane] = acc;
     barrier(CLK_LOCAL_MEM_FENCE);
+    if (warp == 0 && rl < rows) {
+        y[(ulong)yoff + rl] = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+    }
+}
+
+#define Q6W 128
+__kernel void q6_gemv(__global const uchar* w, __global const float* x, __global float* y, const uint k, const uint rows, const uint yoff) {
+    uint lane = get_local_id(0) & 31u;
+    uint warp = get_local_id(0) >> 5;
+    uint r0 = get_group_id(0) * 32u;
+    uint r = r0 + lane;
+    uint blocks = k >> 8;
+    ulong nblocks = (ulong)rows * (ulong)blocks;
+    __global const uchar* ql = w;
+    __global const uchar* qh = w + nblocks * 128ul;
+    __global const uchar* sc = w + nblocks * 192ul;
+    __global const uchar* dd = w + nblocks * 208ul;
+    float acc = 0.0f;
+    if (r < rows) {
+        for (uint b = warp; b < blocks; b += 4u) {
+            ulong sidx = (ulong)b * (ulong)rows + (ulong)r;
+            float fd = f16f((uint)dd[sidx * 2ul] | ((uint)dd[sidx * 2ul + 1ul] << 8));
+            uchar16 scv = *(const __global uchar16*)(sc + sidx * 16ul);
+            uint xb = b * 256u;
+            for (int h = 0; h < 2; h++) {
+                uchar16 qlc[4];
+                #pragma unroll
+                for (int c = 0; c < 4; c++)
+                    qlc[c] = *(const __global uchar16*)(ql + (((ulong)(b * 8u + (uint)(h * 4 + c)) * (ulong)rows + (ulong)r) * 16ul));
+                uchar16 qhc[2];
+                #pragma unroll
+                for (int c = 0; c < 2; c++)
+                    qhc[c] = *(const __global uchar16*)(qh + (((ulong)(b * 4u + (uint)(h * 2 + c)) * (ulong)rows + (ulong)r) * 16ul));
+                for (int m = 0; m < 2; m++) {
+                    uchar16 q0 = qlc[m];
+                    uchar16 q2 = qlc[m + 2];
+                    uchar16 qhb = qhc[m];
+                    float s0 = (float)(char)scv[h * 8 + m + 0];
+                    float s2 = (float)(char)scv[h * 8 + m + 2];
+                    float s4 = (float)(char)scv[h * 8 + m + 4];
+                    float s6 = (float)(char)scv[h * 8 + m + 6];
+                    uint xo = xb + (uint)h * 128u + (uint)m * 16u;
+                    #pragma unroll
+                    for (int i = 0; i < 16; i++) {
+                        uint b0 = q0[i];
+                        uint b32 = q2[i];
+                        uint hb = qhb[i];
+                        float q1 = (float)((int)((b0 & 15u) | ((hb & 3u) << 4)) - 32);
+                        float q2v = (float)((int)((b32 & 15u) | (((hb >> 2) & 3u) << 4)) - 32);
+                        float q3 = (float)((int)((b0 >> 4) | (((hb >> 4) & 3u) << 4)) - 32);
+                        float q4 = (float)((int)((b32 >> 4) | (((hb >> 6) & 3u) << 4)) - 32);
+                        acc += fd * s0 * q1 * x[xo + (uint)i];
+                        acc += fd * s2 * q2v * x[xo + (uint)i + 32u];
+                        acc += fd * s4 * q3 * x[xo + (uint)i + 64u];
+                        acc += fd * s6 * q4 * x[xo + (uint)i + 96u];
+                    }
+                }
+            }
+        }
+    }
+    __local float red[4][32];
+    red[warp][lane] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
     if (warp == 0 && r < rows) {
         y[(ulong)yoff + r] = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
     }
 }
-#define Q6W 8
-__kernel void q6_gemv(__global const uchar* w, __global const float* x, __global float* y, const uint k, const uint rows, const uint yoff) {
-    uint r = get_group_id(0);
+
+__kernel void rmsnorm(__global const float* x, __global const float* w, __global float* out, const uint woff, const uint n, const float eps) {
+    __local float red[256];
     uint tid = get_local_id(0);
-    uint blocks = k >> 8;
-    __global const uchar* wrow = w + (ulong)r * (ulong)blocks * 210ul;
-    float acc = 0.0f;
-    for (uint bi = tid; bi < blocks; bi += Q6W) {
-        __global const uchar* bp = wrow + (ulong)bi * 210ul;
-        float d = f16f((uint)bp[208] | ((uint)bp[209] << 8));
-        uint xbase = bi * 256;
-        for (int h = 0; h < 2; h++) {
-            __global const uchar* ql = bp + h * 64;
-            __global const uchar* qh = bp + 128 + h * 32;
-            __global const signed char* sc = (__global const signed char*)(bp + 192 + h * 8);
-            int base = h * 128;
-            for (int l = 0; l < 32; l++) {
-                uint qlb0 = ql[l]; uint qlb32 = ql[l + 32]; uint qhb = qh[l];
-                int is = l >> 4;
-                float s0 = (float)sc[is + 0];
-                float s2 = (float)sc[is + 2];
-                float s4 = (float)sc[is + 4];
-                float s6 = (float)sc[is + 6];
-                float q1 = (float)((int)((qlb0 & 15u) | ((qhb & 3u) << 4)) - 32);
-                float q2 = (float)((int)((qlb32 & 15u) | (((qhb >> 2) & 3u) << 4)) - 32);
-                float q3 = (float)((int)((qlb0 >> 4) | (((qhb >> 4) & 3u) << 4)) - 32);
-                float q4 = (float)((int)((qlb32 >> 4) | (((qhb >> 6) & 3u) << 4)) - 32);
-                acc += d * s0 * q1 * x[xbase + base + l];
-                acc += d * s2 * q2 * x[xbase + base + l + 32];
-                acc += d * s4 * q3 * x[xbase + base + l + 64];
-                acc += d * s6 * q4 * x[xbase + base + l + 96];
-            }
-        }
+    float s = 0.0f;
+    for (uint i = tid; i < n; i += 256u) {
+        float v = x[i];
+        s += v * v;
     }
-    __local float red[Q6W];
-    red[tid] = acc;
+    red[tid] = s;
     barrier(CLK_LOCAL_MEM_FENCE);
-    for (uint s = Q6W / 2; s > 0; s >>= 1) {
-        if (tid < s) red[tid] += red[tid + s];
+    for (uint st = 128u; st > 0u; st >>= 1) {
+        if (tid < st) red[tid] += red[tid + st];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    if (tid == 0) y[(ulong)yoff + r] = red[0];
+    float scale = 1.0f / sqrt(red[0] / (float)n + eps);
+    for (uint i = tid; i < n; i += 256u) out[i] = x[i] * scale * w[woff + i];
+}
+
+__kernel void qpost(__global const float* qkv, __global const float* w, const uint boff, __global const double* sc, __global float* qrope, __global float* kvbuf, const ulong kbase, const ulong vbase, const uint pos, const uint ne, const uint kv, const uint n_head, const uint n_kv, const uint hd) {
+    uint tid = get_global_id(0);
+    uint hf = hd >> 1;
+    uint qpairs = n_head * hf;
+    if (tid < qpairs) {
+        uint h = tid / hf;
+        uint i = tid % hf;
+        uint o = h * hd + i;
+        double v0 = (double)(qkv[o] + w[boff + o]);
+        double v1 = (double)(qkv[o + hf] + w[boff + o + hf]);
+        double sn = sc[i];
+        double cs = sc[hf + i];
+        qrope[o] = (float)(v0 * cs - v1 * sn);
+        qrope[o + hf] = (float)(v0 * sn + v1 * cs);
+    }
+    uint kpairs = n_kv * hf;
+    if (tid < kpairs) {
+        uint h = tid / hf;
+        uint i = tid % hf;
+        uint o = h * hd + i;
+        uint src = ne + o;
+        double v0 = (double)(qkv[src] + w[boff + ne + o]);
+        double v1 = (double)(qkv[src + hf] + w[boff + ne + o + hf]);
+        double sn = sc[i];
+        double cs = sc[hf + i];
+        ulong dst = kbase + (ulong)pos * (ulong)kv + (ulong)o;
+        kvbuf[dst] = (float)(v0 * cs - v1 * sn);
+        kvbuf[dst + (ulong)hf] = (float)(v0 * sn + v1 * cs);
+    }
+    if (tid < kv) {
+        ulong dst = vbase + (ulong)pos * (ulong)kv + (ulong)tid;
+        kvbuf[dst] = qkv[ne + kv + tid] + w[boff + ne + kv + tid];
+    }
+}
+
+__kernel void attn(__global const float* q, __global const float* kvbuf, __global float* out, const ulong kbase, const ulong vbase, const uint pos, const uint n_head, const uint n_kv, const uint hd, const uint kv, const float scale) {
+    uint h = get_group_id(0);
+    uint lid = get_local_id(0);
+    uint group = n_head / n_kv;
+    uint kvh = h / group;
+    ulong kb = kbase + (ulong)kvh * (ulong)hd;
+    ulong vb = vbase + (ulong)kvh * (ulong)hd;
+    uint nt = pos + 1u;
+    __local float scs[4096];
+    __local float red[128];
+    __global const float* qp = q + h * hd;
+    float mx = -1.0e30f;
+    for (uint t = lid; t < nt; t += 128u) {
+        __global const float* kp = kvbuf + kb + (ulong)t * (ulong)kv;
+        float s = 0.0f;
+        for (uint d = 0; d < hd; d++) s += qp[d] * kp[d];
+        s *= scale;
+        scs[t] = s;
+        if (s > mx) mx = s;
+    }
+    red[lid] = mx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint st = 64u; st > 0u; st >>= 1) {
+        if (lid < st) red[lid] = fmax(red[lid], red[lid + st]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float maxv = red[0];
+    float sum = 0.0f;
+    for (uint t = lid; t < nt; t += 128u) {
+        float e = exp(scs[t] - maxv);
+        scs[t] = e;
+        sum += e;
+    }
+    red[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint st = 64u; st > 0u; st >>= 1) {
+        if (lid < st) red[lid] += red[lid + st];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = 1.0f / red[0];
+    for (uint d = lid; d < hd; d += 128u) {
+        __global const float* vp = kvbuf + vb + (ulong)d;
+        float acc = 0.0f;
+        for (uint t = 0; t < nt; t++) acc += scs[t] * vp[(ulong)t * (ulong)kv];
+        out[h * hd + d] = acc * inv;
+    }
+}
+
+__kernel void silu_mul(__global const float* gu, __global float* gate, const uint nf) {
+    uint i = get_global_id(0);
+    if (i < nf) {
+        float gg = gu[i];
+        gate[i] = gg / (1.0f + exp(-gg)) * gu[nf + i];
+    }
+}
+
+__kernel void add_inplace(__global float* x, __global const float* y, const uint n) {
+    uint i = get_global_id(0);
+    if (i < n) x[i] += y[i];
 }"
 
 pub struct Gpu {
@@ -193,9 +361,31 @@ pub struct Gpu {
     k_q4: u64,
     k_q4v: u64,
     k_q6: u64,
+    k_rms: u64,
+    k_qpost: u64,
+    k_attn: u64,
+    k_silu: u64,
+    k_add: u64,
     x_buf: u64,
     y_buf: u64,
+    b_norm: u64,
+    b_kv: u64,
+    b_x: u64,
+    b_h: u64,
+    b_q: u64,
+    b_att: u64,
+    b_gate: u64,
+    b_sc: u64,
     w_buf: Vec<u64>,
+    slot_rbase: Vec<u64>,
+    slot_trows: Vec<u64>,
+    ne: u64,
+    nf: u64,
+    kv: u64,
+    n_head: u64,
+    n_kv: u64,
+    hd: u64,
+    n_ctx: u64,
     device: str,
 }
 
@@ -211,7 +401,14 @@ priv fn set_u32(kern: u64, idx: u32, val: u32) -> i32 needs { OpenCl } {
     OpenCl.clSetKernelArgU32(kern, idx, 4, v)
 }
 
-/// Start OpenCL, build the kernels, and upload all Q4_0 and Q6_K weights to the GPU.
+priv fn set_f32(kern: u64, idx: u32, val: f32) -> i32 needs { OpenCl } {
+    let v: Vec<f32> = Vec.with_capacity(1)
+    v.push(val)
+    OpenCl.clSetKernelArgF32(kern, idx, 4, v)
+}
+
+/// Start OpenCL, build the kernels, and upload all weights, norms and biases.
+/// Start OpenCL, build the kernels, and upload all weights, norms and biases.
 pub fn gpu_init(m: Model, n_ctx: u64, fd: i32) -> Gpu needs { OpenCl, std.os.Libc } fails { Error } {
     let plats: Vec<u64> = Vec.filled(1, 0)
     let np: Vec<u32> = Vec.filled(1, 0)
@@ -271,118 +468,169 @@ pub fn gpu_init(m: Model, n_ctx: u64, fd: i32) -> Gpu needs { OpenCl, std.os.Lib
         fail Error { msg: "opencl build failed: $logtext" }
     }
     let k_pack = OpenCl.clCreateKernel(prog, c"q4_pack", err)
-    if k_pack == 0 {
-        fail Error { msg: "opencl: kernel lookup failed" }
-    }
+    let k_q6pk = OpenCl.clCreateKernel(prog, c"q6_pack", err)
     let k_q4 = OpenCl.clCreateKernel(prog, c"q4_gemm", err)
     let k_q4v = OpenCl.clCreateKernel(prog, c"q4_gemv", err)
     let k_q6 = OpenCl.clCreateKernel(prog, c"q6_gemv", err)
-    if k_q4 == 0 || k_q4v == 0 || k_q6 == 0 {
+    let k_rms = OpenCl.clCreateKernel(prog, c"rmsnorm", err)
+    let k_qpost = OpenCl.clCreateKernel(prog, c"qpost", err)
+    let k_attn = OpenCl.clCreateKernel(prog, c"attn", err)
+    let k_silu = OpenCl.clCreateKernel(prog, c"silu_mul", err)
+    let k_add = OpenCl.clCreateKernel(prog, c"add_inplace", err)
+    if k_pack == 0 || k_q6pk == 0 || k_q4 == 0 || k_q4v == 0 || k_q6 == 0 || k_rms == 0 || k_qpost == 0 || k_attn == 0 || k_silu == 0 || k_add == 0 {
         fail Error { msg: "opencl: kernel lookup failed" }
     }
-    // Find buffer sizes and upload the weights.
     let nl = m.n_layers
-    let max_k: u64 = 0
-    let max_hidden: u64 = 0
-    let layer: u64 = 0
-    while layer < nl {
-        let base = layer * PER_LAYER
-        let slots: [u64; 7] = [T_Q, T_K, T_V, T_O, T_GATE, T_UP, T_DOWN]
-        for s in slots {
-            let t = m.tensors[base + s]
-            if t.cols > max_k {
-                max_k = t.cols
-            }
-            if t.rows > max_hidden {
-                max_hidden = t.rows
-            }
-        }
-        layer += 1
-    }
+    let ne = m.n_embd
+    let nf = m.n_ff
+    let kvw = m.n_kv * m.head_dim
     let n_slots = nl * PER_LAYER + 3
     let w_buf: Vec<u64> = Vec.filled(n_slots, 0)
+    let slot_rbase: Vec<u64> = Vec.filled(n_slots, 0)
+    let slot_trows: Vec<u64> = Vec.filled(n_slots, 0)
     let mem_err: Vec<i32> = Vec.filled(1, 0)
-    // Raw Q4_0 chunks go through this scratch device buffer, then get repacked.
+    // Raw weight chunks go through this scratch device buffer, then get repacked.
     let raw_cap: u64 = 8 * 1024 * 1024 + 65536
     let raw_buf = OpenCl.clCreateBuffer(ctx, 4, raw_cap, 0, mem_err)
     if raw_buf == 0 {
         fail Error { msg: "opencl: scratch buffer failed" }
     }
-    layer = 0
+    // Q, K, V share one packed buffer (rows: Q, K, V); gate and up share one.
+    let layer: u64 = 0
     while layer < nl {
         let base = layer * PER_LAYER
-        let slots: [u64; 7] = [T_Q, T_K, T_V, T_O, T_GATE, T_UP, T_DOWN]
-        for s in slots {
-            let slot = base + s
-            let t = m.tensors[slot]
-            let blocks = t.cols / 32
-            let row_bytes = blocks * 18
-            let size = t.rows * row_bytes
-            let buf = OpenCl.clCreateBuffer(ctx, 4, size, 0, mem_err)
-            if buf == 0 {
-                fail Error { msg: "opencl: weight buffer failed" }
-            }
-            let rows_per = std.num.max(1, (8 * 1024 * 1024) / row_bytes)
-            let r0: u64 = 0
-            while r0 < t.rows {
-                let rc = std.num.min(rows_per, t.rows - r0)
-                let nbytes = rc * row_bytes
-                let chunk: Vec<u8> = Vec.filled(nbytes, 0)
-                let got = read_at(fd, mut chunk, t.off + r0 * row_bytes)?
-                if got != nbytes {
-                    fail Error { msg: "opencl: weight read failed" }
-                }
-                let wrc = OpenCl.clEnqueueWriteBufferU8(q, raw_buf, 1, 0, nbytes, chunk, 0, 0, 0)
-                if wrc != 0 {
-                    fail Error { msg: "opencl: weight upload failed" }
-                }
-                let perr = 0
-                perr += set_u64(k_pack, 0, raw_buf)
-                perr += set_u64(k_pack, 1, buf)
-                perr += set_u32(k_pack, 2, blocks.to_u32())
-                perr += set_u32(k_pack, 3, r0.to_u32())
-                perr += set_u32(k_pack, 4, rc.to_u32())
-                perr += set_u32(k_pack, 5, t.rows.to_u32())
-                let total = rc * blocks
-                let gl: Vec<u64> = Vec.with_capacity(1)
-                gl.push(((total + 63) / 64) * 64)
-                let ll: Vec<u64> = Vec.with_capacity(1)
-                ll.push(64)
-                perr += OpenCl.clEnqueueNDRangeKernel(q, k_pack, 1, .None, gl, ll, 0, 0, 0)
-                if perr != 0 {
-                    fail Error { msg: "opencl: weight repack failed" }
-                }
-                r0 += rc
-            }
-            w_buf[slot] = buf
+        let qkv_rows = ne + 2 * kvw
+        let qkv_bytes = qkv_rows * (ne / 32) * 18
+        let qkv_buf = OpenCl.clCreateBuffer(ctx, 4, qkv_bytes, 0, mem_err)
+        let gu_rows = 2 * nf
+        let gu_bytes = gu_rows * (ne / 32) * 18
+        let gu_buf = OpenCl.clCreateBuffer(ctx, 4, gu_bytes, 0, mem_err)
+        let o_bytes = ne * (ne / 32) * 18
+        let o_buf = OpenCl.clCreateBuffer(ctx, 4, o_bytes, 0, mem_err)
+        let dn_bytes = ne * (nf / 32) * 18
+        let dn_buf = OpenCl.clCreateBuffer(ctx, 4, dn_bytes, 0, mem_err)
+        if qkv_buf == 0 || gu_buf == 0 || o_buf == 0 || dn_buf == 0 {
+            fail Error { msg: "opencl: weight buffer failed" }
         }
+        pack_q4_tensor(q, fd, k_pack, raw_buf, m.tensors[base + T_Q], qkv_buf, 0, qkv_rows)?
+        pack_q4_tensor(q, fd, k_pack, raw_buf, m.tensors[base + T_K], qkv_buf, ne, qkv_rows)?
+        pack_q4_tensor(q, fd, k_pack, raw_buf, m.tensors[base + T_V], qkv_buf, ne + kvw, qkv_rows)?
+        pack_q4_tensor(q, fd, k_pack, raw_buf, m.tensors[base + T_GATE], gu_buf, 0, gu_rows)?
+        pack_q4_tensor(q, fd, k_pack, raw_buf, m.tensors[base + T_UP], gu_buf, nf, gu_rows)?
+        pack_q4_tensor(q, fd, k_pack, raw_buf, m.tensors[base + T_O], o_buf, 0, ne)?
+        pack_q4_tensor(q, fd, k_pack, raw_buf, m.tensors[base + T_DOWN], dn_buf, 0, ne)?
+        w_buf[base + T_Q] = qkv_buf
+        slot_rbase[base + T_Q] = 0
+        slot_trows[base + T_Q] = qkv_rows
+        w_buf[base + T_K] = qkv_buf
+        slot_rbase[base + T_K] = ne
+        slot_trows[base + T_K] = qkv_rows
+        w_buf[base + T_V] = qkv_buf
+        slot_rbase[base + T_V] = ne + kvw
+        slot_trows[base + T_V] = qkv_rows
+        w_buf[base + T_GATE] = gu_buf
+        slot_rbase[base + T_GATE] = 0
+        slot_trows[base + T_GATE] = gu_rows
+        w_buf[base + T_UP] = gu_buf
+        slot_rbase[base + T_UP] = nf
+        slot_trows[base + T_UP] = gu_rows
+        w_buf[base + T_O] = o_buf
+        slot_rbase[base + T_O] = 0
+        slot_trows[base + T_O] = ne
+        w_buf[base + T_DOWN] = dn_buf
+        slot_rbase[base + T_DOWN] = 0
+        slot_trows[base + T_DOWN] = ne
         layer += 1
     }
-    // Q6_K output projection: streamed in 8 MB chunks from the file.
+    // Q6_K output projection: repacked in row chunks streamed from the file.
     let out_slot = nl * PER_LAYER + 2
     let ot = m.tensors[out_slot]
-    let osize = ot.rows * (ot.cols / 256) * 210
+    let oblocks = ot.cols / 256
+    let orow_bytes = oblocks * 210
+    let osize = ot.rows * orow_bytes
     let obuf = OpenCl.clCreateBuffer(ctx, 4, osize, 0, mem_err)
     if obuf == 0 {
         fail Error { msg: "opencl: output buffer failed" }
     }
-    let ooff: u64 = 0
-    while ooff < osize {
-        let nbytes = std.num.min(8 * 1024 * 1024, osize - ooff)
+    let orows_per = std.num.max(1, (8 * 1024 * 1024) / orow_bytes)
+    let r0: u64 = 0
+    while r0 < ot.rows {
+        let rc = std.num.min(orows_per, ot.rows - r0)
+        let nbytes = rc * orow_bytes
         let chunk: Vec<u8> = Vec.filled(nbytes, 0)
-        let got = read_at(fd, mut chunk, ot.off + ooff)?
+        let got = read_at(fd, mut chunk, ot.off + r0 * orow_bytes)?
         if got != nbytes {
             fail Error { msg: "opencl: output read failed" }
         }
-        let owrc = OpenCl.clEnqueueWriteBufferU8(q, obuf, 1, ooff, nbytes, chunk, 0, 0, 0)
-        if owrc != 0 {
+        let wrc = OpenCl.clEnqueueWriteBufferU8(q, raw_buf, 1, 0, nbytes, chunk, 0, 0, 0)
+        if wrc != 0 {
             fail Error { msg: "opencl: output upload failed" }
         }
-        ooff += nbytes
+        let perr = 0
+        perr += set_u64(k_q6pk, 0, raw_buf)
+        perr += set_u64(k_q6pk, 1, obuf)
+        perr += set_u32(k_q6pk, 2, oblocks.to_u32())
+        perr += set_u32(k_q6pk, 3, r0.to_u32())
+        perr += set_u32(k_q6pk, 4, rc.to_u32())
+        perr += set_u32(k_q6pk, 5, ot.rows.to_u32())
+        let total = rc * oblocks
+        let gl: Vec<u64> = Vec.with_capacity(1)
+        gl.push(((total + 63) / 64) * 64)
+        let ll: Vec<u64> = Vec.with_capacity(1)
+        ll.push(64)
+        perr += OpenCl.clEnqueueNDRangeKernel(q, k_q6pk, 1, .None, gl, ll, 0, 0, 0)
+        if perr != 0 {
+            fail Error { msg: "opencl: output repack failed" }
+        }
+        r0 += rc
     }
     w_buf[out_slot] = obuf
-    let xf = n_ctx * max_k
-    let kvw = m.n_kv * m.head_dim
+    slot_rbase[out_slot] = 0
+    slot_trows[out_slot] = ot.rows
+    // Norms and biases packed for the GPU forward path.
+    let norms: Vec<f32> = Vec.with_capacity((3 * ne + 2 * kvw) * nl + ne)
+    layer = 0
+    while layer < nl {
+        let base = layer * PER_LAYER
+        let kinds: [u64; 5] = [T_ATTN_NORM, T_FFN_NORM, T_Q_BIAS, T_K_BIAS, T_V_BIAS]
+        for s in kinds {
+            let t = m.tensors[base + s]
+            let cnt = t.rows * t.cols
+            let i: u64 = 0
+            while i < cnt {
+                norms.push(f32_at(m.bytes, t.off + i * 4))
+                i += 1
+            }
+        }
+        layer += 1
+    }
+    let ont = m.tensors[nl * PER_LAYER + 1]
+    let oi: u64 = 0
+    while oi < ont.rows * ont.cols {
+        norms.push(f32_at(m.bytes, ont.off + oi * 4))
+        oi += 1
+    }
+    let b_norm = OpenCl.clCreateBuffer(ctx, 4, norms.len() * 4, 0, mem_err)
+    if b_norm == 0 {
+        fail Error { msg: "opencl: norm buffer failed" }
+    }
+    let nwrc = OpenCl.clEnqueueWriteBufferF32(q, b_norm, 1, 0, norms.len() * 4, norms, 0, 0, 0)
+    if nwrc != 0 {
+        fail Error { msg: "opencl: norm upload failed" }
+    }
+    // KV cache on the device and activation scratch for the full-GPU path.
+    let kvbytes = 2 * nl * n_ctx * kvw * 4
+    let b_kv = OpenCl.clCreateBuffer(ctx, 4, kvbytes, 0, mem_err)
+    let b_x = OpenCl.clCreateBuffer(ctx, 4, ne * 4, 0, mem_err)
+    let b_h = OpenCl.clCreateBuffer(ctx, 4, ne * 4, 0, mem_err)
+    let b_q = OpenCl.clCreateBuffer(ctx, 4, ne * 4, 0, mem_err)
+    let b_att = OpenCl.clCreateBuffer(ctx, 4, ne * 4, 0, mem_err)
+    let b_gate = OpenCl.clCreateBuffer(ctx, 4, nf * 4, 0, mem_err)
+    let b_sc = OpenCl.clCreateBuffer(ctx, 4, m.head_dim * 8, 0, mem_err)
+    if b_kv == 0 || b_x == 0 || b_h == 0 || b_q == 0 || b_att == 0 || b_gate == 0 || b_sc == 0 {
+        fail Error { msg: "opencl: gpu scratch buffer failed" }
+    }
+    let xf = n_ctx * std.num.max(max_k_of(m), ne)
     let yf = std.num.max(m.vocab, std.num.max(n_ctx * (m.n_embd + 2 * kvw), n_ctx * 2 * m.n_ff))
     let x_buf = OpenCl.clCreateBuffer(ctx, 4, xf * 4, 0, mem_err)
     let y_buf = OpenCl.clCreateBuffer(ctx, 4, yf * 4, 0, mem_err)
@@ -392,6 +640,7 @@ pub fn gpu_init(m: Model, n_ctx: u64, fd: i32) -> Gpu needs { OpenCl, std.os.Lib
     let _ = OpenCl.clFinish(q)
     let _ = OpenCl.clReleaseMemObject(raw_buf)
     let _ = OpenCl.clReleaseKernel(k_pack)
+    let _ = OpenCl.clReleaseKernel(k_q6pk)
     let _ = OpenCl.clReleaseProgram(prog)
     close_raw(fd)
     Gpu {
@@ -400,10 +649,87 @@ pub fn gpu_init(m: Model, n_ctx: u64, fd: i32) -> Gpu needs { OpenCl, std.os.Lib
         k_q4: k_q4,
         k_q4v: k_q4v,
         k_q6: k_q6,
+        k_rms: k_rms,
+        k_qpost: k_qpost,
+        k_attn: k_attn,
+        k_silu: k_silu,
+        k_add: k_add,
         x_buf: x_buf,
         y_buf: y_buf,
+        b_norm: b_norm,
+        b_kv: b_kv,
+        b_x: b_x,
+        b_h: b_h,
+        b_q: b_q,
+        b_att: b_att,
+        b_gate: b_gate,
+        b_sc: b_sc,
         w_buf: w_buf,
+        slot_rbase: slot_rbase,
+        slot_trows: slot_trows,
+        ne: ne,
+        nf: nf,
+        kv: kvw,
+        n_head: m.n_head,
+        n_kv: m.n_kv,
+        hd: m.head_dim,
+        n_ctx: n_ctx,
         device: device,
+    }
+}
+
+priv fn max_k_of(m: Model) -> u64 {
+    let mk: u64 = 0
+    let layer: u64 = 0
+    while layer < m.n_layers {
+        let base = layer * PER_LAYER
+        let slots: [u64; 7] = [T_Q, T_K, T_V, T_O, T_GATE, T_UP, T_DOWN]
+        for s in slots {
+            let t = m.tensors[base + s]
+            if t.cols > mk {
+                mk = t.cols
+            }
+        }
+        layer += 1
+    }
+    mk
+}
+
+/// Stream one Q4_0 tensor from the file and repack it into `dst` rows [r_base, r_base+rows).
+priv fn pack_q4_tensor(q: u64, fd: i32, k_pack: u64, raw_buf: u64, t: Tensor, dst: u64, r_base: u64, trows: u64) -> () needs { OpenCl, std.os.Libc } fails { Error } {
+    let blocks = t.cols / 32
+    let row_bytes = blocks * 18
+    let rows_per = std.num.max(1, (8 * 1024 * 1024) / row_bytes)
+    let r0: u64 = 0
+    while r0 < t.rows {
+        let rc = std.num.min(rows_per, t.rows - r0)
+        let nbytes = rc * row_bytes
+        let chunk: Vec<u8> = Vec.filled(nbytes, 0)
+        let got = read_at(fd, mut chunk, t.off + r0 * row_bytes)?
+        if got != nbytes {
+            fail Error { msg: "opencl: weight read failed" }
+        }
+        let wrc = OpenCl.clEnqueueWriteBufferU8(q, raw_buf, 1, 0, nbytes, chunk, 0, 0, 0)
+        if wrc != 0 {
+            fail Error { msg: "opencl: weight upload failed" }
+        }
+        let perr = 0
+        perr += set_u64(k_pack, 0, raw_buf)
+        perr += set_u64(k_pack, 1, dst)
+        perr += set_u32(k_pack, 2, blocks.to_u32())
+        perr += set_u32(k_pack, 3, (r_base + r0).to_u32())
+        perr += set_u32(k_pack, 4, rc.to_u32())
+        perr += set_u32(k_pack, 5, trows.to_u32())
+        let total = rc * blocks
+        let gl: Vec<u64> = Vec.with_capacity(1)
+        gl.push(((total + 63) / 64) * 64)
+        let ll: Vec<u64> = Vec.with_capacity(1)
+        ll.push(64)
+        perr += OpenCl.clEnqueueNDRangeKernel(q, k_pack, 1, .None, gl, ll, 0, 0, 0)
+        if perr != 0 {
+            fail Error { msg: "opencl: weight repack failed" }
+        }
+        r0 += rc
     }
 }
 
@@ -411,6 +737,8 @@ pub fn gpu_init(m: Model, n_ctx: u64, fd: i32) -> Gpu needs { OpenCl, std.os.Lib
 priv fn gpu_launch(g: Gpu, tensor: Tensor, n_tok: u64, slot: u64, yoff: u64) -> i32 needs { OpenCl } {
     let rows = tensor.rows
     let k = tensor.cols
+    let trows = g.slot_trows[slot]
+    let rbase = g.slot_rbase[slot]
     let errc = 0
     if tensor.kind == 14 {
         errc += set_u64(g.k_q6, 0, g.w_buf[slot])
@@ -419,10 +747,11 @@ priv fn gpu_launch(g: Gpu, tensor: Tensor, n_tok: u64, slot: u64, yoff: u64) -> 
         errc += set_u32(g.k_q6, 3, k.to_u32())
         errc += set_u32(g.k_q6, 4, rows.to_u32())
         errc += set_u32(g.k_q6, 5, yoff.to_u32())
+        let groups = (rows + 31) / 32
         let gl: Vec<u64> = Vec.with_capacity(1)
-        gl.push(rows * 8)
+        gl.push(groups * 128)
         let ll: Vec<u64> = Vec.with_capacity(1)
-        ll.push(8)
+        ll.push(128)
         errc += OpenCl.clEnqueueNDRangeKernel(g.queue, g.k_q6, 1, .None, gl, ll, 0, 0, 0)
     } else if n_tok == 1 {
         errc += set_u64(g.k_q4v, 0, g.w_buf[slot])
@@ -430,7 +759,9 @@ priv fn gpu_launch(g: Gpu, tensor: Tensor, n_tok: u64, slot: u64, yoff: u64) -> 
         errc += set_u64(g.k_q4v, 2, g.y_buf)
         errc += set_u32(g.k_q4v, 3, k.to_u32())
         errc += set_u32(g.k_q4v, 4, rows.to_u32())
-        errc += set_u32(g.k_q4v, 5, yoff.to_u32())
+        errc += set_u32(g.k_q4v, 5, trows.to_u32())
+        errc += set_u32(g.k_q4v, 6, rbase.to_u32())
+        errc += set_u32(g.k_q4v, 7, yoff.to_u32())
         let groups = (rows + 31) / 32
         let gl: Vec<u64> = Vec.with_capacity(1)
         gl.push(groups * 128)
@@ -443,8 +774,10 @@ priv fn gpu_launch(g: Gpu, tensor: Tensor, n_tok: u64, slot: u64, yoff: u64) -> 
         errc += set_u64(g.k_q4, 2, g.y_buf)
         errc += set_u32(g.k_q4, 3, k.to_u32())
         errc += set_u32(g.k_q4, 4, rows.to_u32())
-        errc += set_u32(g.k_q4, 5, n_tok.to_u32())
-        errc += set_u32(g.k_q4, 6, yoff.to_u32())
+        errc += set_u32(g.k_q4, 5, trows.to_u32())
+        errc += set_u32(g.k_q4, 6, rbase.to_u32())
+        errc += set_u32(g.k_q4, 7, n_tok.to_u32())
+        errc += set_u32(g.k_q4, 8, yoff.to_u32())
         let tg = (n_tok + 15) / 16
         let gl: Vec<u64> = Vec.with_capacity(2)
         gl.push(((rows + 31) / 32) * 128)
@@ -513,8 +846,235 @@ pub fn gpu_gateup(g: Gpu, m: Model, base: u64, h: [f32], n_tok: u64) -> Vec<f32>
     gpu_read(g, n_tok * 2 * nf)?
 }
 
+priv fn run1(q: u64, kern: u64, work: u64, local: u64) -> i32 needs { OpenCl } {
+    let gl: Vec<u64> = Vec.with_capacity(1)
+    gl.push(work)
+    let ll: Vec<u64> = Vec.with_capacity(1)
+    ll.push(local)
+    OpenCl.clEnqueueNDRangeKernel(q, kern, 1, .None, gl, ll, 0, 0, 0)
+}
+
+/// Upload the prompt part of the host KV cache (positions 0 .. st.pos) to the device.
+pub fn gpu_kv_upload(m: Model, st: State, g: Gpu) -> () needs { OpenCl } fails { Error } {
+    let nl = m.n_layers
+    let kv = m.n_kv * m.head_dim
+    let n = st.pos
+    if n == 0 {
+        return
+    }
+    let layer: u64 = 0
+    while layer < nl {
+        let from = layer * st.n_ctx * kv
+        let to = from + n * kv
+        let kbase = (layer * g.n_ctx * kv) * 4
+        let vbase = (nl * g.n_ctx * kv + layer * g.n_ctx * kv) * 4
+        let r1 = OpenCl.clEnqueueWriteBufferF32(g.queue, g.b_kv, 1, kbase, n * kv * 4, st.kv_k[from..to], 0, 0, 0)
+        let r2 = OpenCl.clEnqueueWriteBufferF32(g.queue, g.b_kv, 1, vbase, n * kv * 4, st.kv_v[from..to], 0, 0, 0)
+        if r1 != 0 || r2 != 0 {
+            fail Error { msg: "opencl: kv upload failed" }
+        }
+        layer += 1
+    }
+    let _ = OpenCl.clFinish(g.queue)
+}
+
+/// Run one token fully on the GPU (all layers, KV cache, output layer) and return
+/// the logits. The whole token is one command stream; only the logits come back.
+pub fn gpu_token(m: Model, mut st: State, g: Gpu, token: u64) -> Vec<f32> needs { OpenCl } fails { Error } {
+    let nl = m.n_layers
+    let ne = g.ne
+    let nf = g.nf
+    let kv = g.kv
+    let hd = g.hd
+    let hf = hd / 2
+    let pos = st.pos
+    if pos >= g.n_ctx || pos >= 4096 {
+        fail Error { msg: "opencl: context too long for the GPU path" }
+    }
+    st.x = dequant_row(m.bytes, m.tensors[nl * PER_LAYER], token)
+    let wrc = OpenCl.clEnqueueWriteBufferF32(g.queue, g.b_x, 1, 0, ne * 4, st.x, 0, 0, 0)
+    if wrc != 0 {
+        fail Error { msg: "opencl: input upload failed" }
+    }
+    // RoPE sin/cos for this position (computed in f64 on the host, same as CPU path).
+    let sc: Vec<f64> = Vec.with_capacity(hd)
+    let i0: u64 = 0
+    while i0 < hf {
+        let pair = std.f64.sin_cos(pos.to_f64() * st.inv_freq[i0])
+        sc.push(pair.0)
+        i0 += 1
+    }
+    i0 = 0
+    while i0 < hf {
+        let pair = std.f64.sin_cos(pos.to_f64() * st.inv_freq[i0])
+        sc.push(pair.1)
+        i0 += 1
+    }
+    let swrc = OpenCl.clEnqueueWriteBufferF64(g.queue, g.b_sc, 1, 0, hd * 8, sc, 0, 0, 0)
+    if swrc != 0 {
+        fail Error { msg: "opencl: rope upload failed" }
+    }
+    let per_layer = 3 * ne + 2 * kv
+    let kvsize = nl * g.n_ctx * kv
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let rms = g.k_rms
+    let qv = g.k_q4v
+    let qp = g.k_qpost
+    let at = g.k_attn
+    let ad = g.k_add
+    let sl = g.k_silu
+    let agl: Vec<u64> = Vec.with_capacity(1)
+    agl.push(g.n_head * 128)
+    let all: Vec<u64> = Vec.with_capacity(1)
+    all.push(128)
+    let layer: u64 = 0
+    while layer < nl {
+        let base = layer * PER_LAYER
+        let woff = layer * per_layer
+        let kbase = layer * g.n_ctx * kv
+        let vbase = kvsize + kbase
+        let errc = 0
+        let qkv_rows = ne + 2 * kv
+        let gu_rows = 2 * nf
+        // attn norm: x -> h
+        errc += set_u64(rms, 0, g.b_x)
+        errc += set_u64(rms, 1, g.b_norm)
+        errc += set_u64(rms, 2, g.b_h)
+        errc += set_u32(rms, 3, woff.to_u32())
+        errc += set_u32(rms, 4, ne.to_u32())
+        errc += set_f32(rms, 5, m.eps)
+        errc += run1(g.queue, rms, 256, 256)
+        // qkv: h -> y_buf
+        errc += set_u64(qv, 0, g.w_buf[base + T_Q])
+        errc += set_u64(qv, 1, g.b_h)
+        errc += set_u64(qv, 2, g.y_buf)
+        errc += set_u32(qv, 3, ne.to_u32())
+        errc += set_u32(qv, 4, qkv_rows.to_u32())
+        errc += set_u32(qv, 5, qkv_rows.to_u32())
+        errc += set_u32(qv, 6, 0)
+        errc += set_u32(qv, 7, 0)
+        errc += run1(g.queue, qv, ((qkv_rows + 31) / 32) * 128, 128)
+        // qpost: bias + rope + KV cache
+        errc += set_u64(qp, 0, g.y_buf)
+        errc += set_u64(qp, 1, g.b_norm)
+        errc += set_u32(qp, 2, (woff + 2 * ne).to_u32())
+        errc += set_u64(qp, 3, g.b_sc)
+        errc += set_u64(qp, 4, g.b_q)
+        errc += set_u64(qp, 5, g.b_kv)
+        errc += set_u64(qp, 6, kbase)
+        errc += set_u64(qp, 7, vbase)
+        errc += set_u32(qp, 8, pos.to_u32())
+        errc += set_u32(qp, 9, ne.to_u32())
+        errc += set_u32(qp, 10, kv.to_u32())
+        errc += set_u32(qp, 11, g.n_head.to_u32())
+        errc += set_u32(qp, 12, g.n_kv.to_u32())
+        errc += set_u32(qp, 13, hd.to_u32())
+        errc += run1(g.queue, qp, 2048, 64)
+        // attention: qrope + kv cache -> att
+        errc += set_u64(at, 0, g.b_q)
+        errc += set_u64(at, 1, g.b_kv)
+        errc += set_u64(at, 2, g.b_att)
+        errc += set_u64(at, 3, kbase)
+        errc += set_u64(at, 4, vbase)
+        errc += set_u32(at, 5, pos.to_u32())
+        errc += set_u32(at, 6, g.n_head.to_u32())
+        errc += set_u32(at, 7, g.n_kv.to_u32())
+        errc += set_u32(at, 8, hd.to_u32())
+        errc += set_u32(at, 9, kv.to_u32())
+        errc += set_f32(at, 10, scale)
+        errc += OpenCl.clEnqueueNDRangeKernel(g.queue, at, 1, .None, agl, all, 0, 0, 0)
+        // o projection: att -> y_buf
+        errc += set_u64(qv, 0, g.w_buf[base + T_O])
+        errc += set_u64(qv, 1, g.b_att)
+        errc += set_u64(qv, 2, g.y_buf)
+        errc += set_u32(qv, 3, ne.to_u32())
+        errc += set_u32(qv, 4, ne.to_u32())
+        errc += set_u32(qv, 5, ne.to_u32())
+        errc += set_u32(qv, 6, 0)
+        errc += set_u32(qv, 7, 0)
+        errc += run1(g.queue, qv, ((ne + 31) / 32) * 128, 128)
+        // x += o
+        errc += set_u64(ad, 0, g.b_x)
+        errc += set_u64(ad, 1, g.y_buf)
+        errc += set_u32(ad, 2, ne.to_u32())
+        errc += run1(g.queue, ad, ((ne + 63) / 64) * 64, 64)
+        // ffn norm: x -> h
+        errc += set_u64(rms, 0, g.b_x)
+        errc += set_u64(rms, 1, g.b_norm)
+        errc += set_u64(rms, 2, g.b_h)
+        errc += set_u32(rms, 3, (woff + ne).to_u32())
+        errc += set_u32(rms, 4, ne.to_u32())
+        errc += set_f32(rms, 5, m.eps)
+        errc += run1(g.queue, rms, 256, 256)
+        // gate + up: h -> y_buf
+        errc += set_u64(qv, 0, g.w_buf[base + T_GATE])
+        errc += set_u64(qv, 1, g.b_h)
+        errc += set_u64(qv, 2, g.y_buf)
+        errc += set_u32(qv, 3, ne.to_u32())
+        errc += set_u32(qv, 4, gu_rows.to_u32())
+        errc += set_u32(qv, 5, gu_rows.to_u32())
+        errc += set_u32(qv, 6, 0)
+        errc += set_u32(qv, 7, 0)
+        errc += run1(g.queue, qv, ((gu_rows + 31) / 32) * 128, 128)
+        // silu(gate) * up -> gate buffer
+        errc += set_u64(sl, 0, g.y_buf)
+        errc += set_u64(sl, 1, g.b_gate)
+        errc += set_u32(sl, 2, nf.to_u32())
+        errc += run1(g.queue, sl, ((nf + 63) / 64) * 64, 64)
+        // down projection: gate -> y_buf
+        errc += set_u64(qv, 0, g.w_buf[base + T_DOWN])
+        errc += set_u64(qv, 1, g.b_gate)
+        errc += set_u64(qv, 2, g.y_buf)
+        errc += set_u32(qv, 3, nf.to_u32())
+        errc += set_u32(qv, 4, ne.to_u32())
+        errc += set_u32(qv, 5, ne.to_u32())
+        errc += set_u32(qv, 6, 0)
+        errc += set_u32(qv, 7, 0)
+        errc += run1(g.queue, qv, ((ne + 31) / 32) * 128, 128)
+        // x += down
+        errc += set_u64(ad, 0, g.b_x)
+        errc += set_u64(ad, 1, g.y_buf)
+        errc += set_u32(ad, 2, ne.to_u32())
+        errc += run1(g.queue, ad, ((ne + 63) / 64) * 64, 64)
+        if errc != 0 {
+            fail Error { msg: "opencl: layer launch failed" }
+        }
+        layer += 1
+    }
+    // final norm: x -> h
+    let e2 = 0
+    e2 += set_u64(rms, 0, g.b_x)
+    e2 += set_u64(rms, 1, g.b_norm)
+    e2 += set_u64(rms, 2, g.b_h)
+    e2 += set_u32(rms, 3, (nl * per_layer).to_u32())
+    e2 += set_u32(rms, 4, ne.to_u32())
+    e2 += set_f32(rms, 5, m.eps)
+    e2 += run1(g.queue, rms, 256, 256)
+    // output layer: h -> y_buf
+    let out_slot = nl * PER_LAYER + 2
+    let q6 = g.k_q6
+    e2 += set_u64(q6, 0, g.w_buf[out_slot])
+    e2 += set_u64(q6, 1, g.b_h)
+    e2 += set_u64(q6, 2, g.y_buf)
+    e2 += set_u32(q6, 3, ne.to_u32())
+    e2 += set_u32(q6, 4, m.vocab.to_u32())
+    e2 += set_u32(q6, 5, 0)
+    e2 += run1(g.queue, q6, ((m.vocab + 31) / 32) * 128, 128)
+    if e2 != 0 {
+        fail Error { msg: "opencl: output launch failed" }
+    }
+    st.pos += 1
+    gpu_read(g, m.vocab)?
+}
+
 /// Run one token through all layers on the GPU for the matrix products.
 pub fn gpu_forward(m: Model, mut st: State, g: Gpu, token: u64) -> () needs { std.tasks.Tasks, OpenCl } fails { Error } {
+    gpu_forward_old(m, mut st, g, token)?
+    st.pos += 1
+}
+
+/// Old mixed path (kept for reference and fallback tests).
+priv fn gpu_forward_old(m: Model, mut st: State, g: Gpu, token: u64) -> () needs { std.tasks.Tasks, OpenCl } fails { Error } {
     let nl = m.n_layers
     let ne = m.n_embd
     let nf = m.n_ff
@@ -524,14 +1084,12 @@ pub fn gpu_forward(m: Model, mut st: State, g: Gpu, token: u64) -> () needs { st
     while layer < nl {
         let base = layer * PER_LAYER
         let h = rmsnorm(m.bytes, m.tensors[base + T_ATTN_NORM], st.x, m.eps)
-
         let qkv = gpu_qkv(g, m, base, h, 1)?
         add_bias_at(m.bytes, m.tensors[base + T_Q_BIAS], mut qkv, 0, ne)
         rope_at(mut qkv, 0, m.n_head, st.pos, st.inv_freq, m.head_dim)
         add_bias_at(m.bytes, m.tensors[base + T_K_BIAS], mut qkv, ne, kv_dim)
         rope_at(mut qkv, ne, m.n_kv, st.pos, st.inv_freq, m.head_dim)
         add_bias_at(m.bytes, m.tensors[base + T_V_BIAS], mut qkv, ne + kv_dim, kv_dim)
-
         let cache_off = (layer * st.n_ctx + st.pos) * kv_dim
         let i: u64 = 0
         while i < kv_dim {
@@ -539,7 +1097,6 @@ pub fn gpu_forward(m: Model, mut st: State, g: Gpu, token: u64) -> () needs { st
             st.kv_v[cache_off + i] = qkv[ne + kv_dim + i]
             i += 1
         }
-
         let att = attention(m, mut st, layer, qkv, 0, st.pos)
         let o = gpu_matmul(g, m, m.tensors[base + T_O], att, 1, base + T_O)?
         i = 0
@@ -547,7 +1104,6 @@ pub fn gpu_forward(m: Model, mut st: State, g: Gpu, token: u64) -> () needs { st
             st.x[i] += o[i]
             i += 1
         }
-
         let h2 = rmsnorm(m.bytes, m.tensors[base + T_FFN_NORM], st.x, m.eps)
         let gu = gpu_gateup(g, m, base, h2, 1)?
         let gate: Vec<f32> = Vec.with_capacity(nf)
@@ -565,7 +1121,6 @@ pub fn gpu_forward(m: Model, mut st: State, g: Gpu, token: u64) -> () needs { st
         }
         layer += 1
     }
-    st.pos += 1
 }
 
 /// Run `n_tok` prompt tokens at once with GPU matrix products.

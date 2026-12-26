@@ -123,12 +123,15 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             // Generation: greedy, one token at a time.
             let gen: Vec<u64> = with_capacity_gen(n_gen)
             let t_tg = std.perf.now_ns()
+            if g is .Some(gv) {
+                gpu_kv_upload(m, st, gv)?
+            }
             i = 0
             while i < n_gen {
                 gen.push(next)
                 if g is .Some(gv) {
-                    gpu_forward(m, mut st, gv, next)?
-                    next = argmax(gpu_logits(m, st, gv)?)
+                    let lg = gpu_token(m, mut st, gv, next)?
+                    next = argmax(lg)
                 } else {
                     forward(m, mut st, next)
                     next = argmax(logits(m, st))
@@ -209,6 +212,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             let pp_ns = std.perf.now_ns() - t_pp
             let gen: Vec<u64> = with_capacity_gen(n_gen)
             let t_tg = std.perf.now_ns()
+            if g is .Some(gv) {
+                gpu_kv_upload(m, st, gv)?
+            }
             let i: u64 = 0
             let stop = false
             while i < n_gen && !stop {
@@ -217,8 +223,8 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
                 } else {
                     gen.push(next)
                     if g is .Some(gv) {
-                        gpu_forward(m, mut st, gv, next)?
-                        next = argmax(gpu_logits(m, st, gv)?)
+                        let lg = gpu_token(m, mut st, gv, next)?
+                        next = argmax(lg)
                     } else {
                         forward(m, mut st, next)
                         next = argmax(logits(m, st))
@@ -264,12 +270,15 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             } else {
                 argmax(logits(m, st))
             }
+            if g is .Some(gv) {
+                gpu_kv_upload(m, st, gv)?
+            }
             let k: u64 = 0
             while k < n_gen {
                 out.push(next)
                 if g is .Some(gv) {
-                    gpu_forward(m, mut st, gv, next)?
-                    next = argmax(gpu_logits(m, st, gv)?)
+                    let lg = gpu_token(m, mut st, gv, next)?
+                    next = argmax(lg)
                 } else {
                     forward(m, mut st, next)
                     next = argmax(logits(m, st))
