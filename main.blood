@@ -45,7 +45,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     try {
         let args = std.os.args()
         if args.len() < 2 {
-            std.sys.Stdio.eprintln("usage: llm <model.gguf> bench <n_prompt> <n_gen> | ids <id...> <n_gen>")
+            std.sys.Stdio.eprintln("usage: llm <model.gguf> bench <n_prompt> <n_gen> | ids <id...> <n_gen> | tok <text> | text <prompt> [n_gen] | raw <text> [n_gen]")
             return 2
         }
         let t_load = std.perf.now_ns()
@@ -88,6 +88,69 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             let rss = peak_rss_mb()
             out.push("peak_rss_mb=$rss\n")
             std.sys.Stdio.write_out(out)?
+        } else if mode == "tok" {
+            if args.len() < 3 {
+                std.sys.Stdio.eprintln("usage: llm <model.gguf> tok <text>")
+                return 2
+            }
+            let tk = build_tokenizer(m)
+            let ids = encode(tk, args[2])
+            let s = "ids:"
+            for id in ids {
+                s.push(" $id")
+            }
+            let bytes = decode(tk, ids)
+            let text = std.text.from_utf8_lossy(bytes)
+            s.push("\ntext: $text\n")
+            std.sys.Stdio.write_out(s)?
+        } else if mode == "text" || mode == "raw" {
+            if args.len() < 3 {
+                std.sys.Stdio.eprintln("usage: llm <model.gguf> text <prompt> [n_gen] | raw <text> [n_gen]")
+                return 2
+            }
+            let n_gen: u64 = if args.len() > 3 {
+                std.num.parse_u64(args[3])?
+            } else {
+                64
+            }
+            let t_tok = std.perf.now_ns()
+            let tk = build_tokenizer(m)
+            let prompt = ""
+            if mode == "text" {
+                prompt.push("<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\n")
+                prompt.push(args[2])
+                prompt.push("<|im_end|>\n<|im_start|>assistant\n")
+            } else {
+                prompt.push(args[2])
+            }
+            let prompt_ids = encode(tk, prompt)
+            let tok_s = (std.perf.now_ns() - t_tok).to_f64() / 1_000_000_000.0
+            let st = new_state(m, prompt_ids.len() + n_gen + 4)
+            let t_pp = std.perf.now_ns()
+            forward_batch(m, mut st, prompt_ids, prompt_ids.len())
+            let next = argmax(logits(m, st))
+            let pp_ns = std.perf.now_ns() - t_pp
+            let gen: Vec<u64> = with_capacity_gen(n_gen)
+            let t_tg = std.perf.now_ns()
+            let i: u64 = 0
+            let stop = false
+            while i < n_gen && !stop {
+                if next == m.eos || next == 151643 {
+                    stop = true
+                } else {
+                    gen.push(next)
+                    forward(m, mut st, next)
+                    next = argmax(logits(m, st))
+                    i += 1
+                }
+            }
+            let tg_ns = std.perf.now_ns() - t_tg
+            let bytes = decode(tk, gen)
+            let text = std.text.from_utf8_lossy(bytes)
+            let msg = "prompt_tokens=${prompt_ids.len()} tokenize_s=${fmt2(tok_s)} pp_tps=${fmt2(prompt_ids.len().to_f64() / (pp_ns.to_f64() / 1_000_000_000.0))} tg_tps=${fmt2(gen.len().to_f64() / (tg_ns.to_f64() / 1_000_000_000.0))}\n"
+            std.sys.Stdio.write_out(msg)?
+            std.sys.Stdio.write_out(text)?
+            std.sys.Stdio.write_out("\n")?
         } else if mode == "ids" {
             // ids <id> [id...] <n_gen>: all args but the last are prompt ids.
             let n_gen: u64 = std.num.parse_u64(args[args.len() - 1])?
