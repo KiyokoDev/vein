@@ -1,0 +1,5 @@
+bin/
+models/
+.blood/
+*.gguf
+__pycache__/
