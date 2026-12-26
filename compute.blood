@@ -1,5 +1,5 @@
-/// Quantized math: Q4_0, Q6_K and F32 dequantization and matrix-vector products.
-/// Matrix-vector products split their rows over worker tasks when Tasks is provided.
+/// Quantized math: Q4_0, Q6_K and F32 dequantization, matrix-vector products (one token)
+/// and matrix-matrix products (batched prompt tokens). Rows are split over worker tasks.
 namespace llm
 
 const Q4: [f32; 16] = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
@@ -8,15 +8,15 @@ priv fn i8_at(b: [u8], at: u64) -> i32 {
     b[at].to_i8().to_i32()
 }
 
-/// Dequantize one 256-value Q6_K block into `out` (which has 256 entries).
-priv fn q6_block(b: [u8], off: u64, mut out: [f32]) {
+/// Dequantize one 256-value Q6_K block into `out[at .. at + 256]`.
+priv fn q6_block(b: [u8], off: u64, mut out: [f32], at: u64) {
     let d = f16_at(b, off + 208)
     let half: u64 = 0
     while half < 2 {
         let ql = off + half * 64
         let qh = off + 128 + half * 32
         let sc = off + 192 + half * 8
-        let base = half * 128
+        let base = at + half * 128
         let l: u64 = 0
         while l < 32 {
             let is = l / 16
@@ -77,7 +77,7 @@ pub fn dequant_row(b: [u8], t: Tensor, row: u64) -> Vec<f32> {
         let block: Vec<f32> = Vec.filled(256, 0.0)
         let k: u64 = 0
         while k < blocks {
-            q6_block(b, base + k * 210, mut block)
+            q6_block(b, base + k * 210, mut block, 0)
             let j: u64 = 0
             while j < 256 {
                 out.push(block[j])
@@ -87,6 +87,45 @@ pub fn dequant_row(b: [u8], t: Tensor, row: u64) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Write the dequantized row `row` into `w` (which must have `t.cols` entries).
+@overflow(wrap)
+pub fn dequant_row_into(b: [u8], t: Tensor, row: u64, mut w: Vec<f32>) {
+    if t.kind == 2 {
+        let blocks = t.cols / 32
+        let base = t.off + row * blocks * 18
+        let k: u64 = 0
+        while k < blocks {
+            let bp = base + k * 18
+            let d = f16_at(b, bp)
+            let qs = bp + 2
+            let kk = k * 32
+            let j: u64 = 0
+            while j < 16 {
+                let byte = b[qs + j].to_u64()
+                w[kk + j] = Q4[byte & 15] * d
+                w[kk + j + 16] = Q4[byte >> 4] * d
+                j += 1
+            }
+            k += 1
+        }
+    } else if t.kind == 14 {
+        let blocks = t.cols / 256
+        let base = t.off + row * blocks * 210
+        let k: u64 = 0
+        while k < blocks {
+            q6_block(b, base + k * 210, mut w, k * 256)
+            k += 1
+        }
+    } else {
+        let base = t.off + row * t.cols * 4
+        let i: u64 = 0
+        while i < t.cols {
+            w[i] = f32_at(b, base + i * 4)
+            i += 1
+        }
+    }
 }
 
 /// Eight Q4_0 weights from 8 stored bytes, scaled by `d`.
@@ -106,18 +145,20 @@ priv fn q4_weights8(b: [u8], qs: u64, d: f32, high: bool, start: u64) -> simd<f3
     std.simd.f32x8.from_array(w)
 }
 
-priv fn dot_slice(a: [f32], b: [f32], n: u64) -> f32 {
+@overflow(wrap)
+priv fn dot_at(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
     let acc = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
     while i < n {
-        let va = std.simd.f32x8.load_slice(a, i)
-        let vb = std.simd.f32x8.load_slice(b, i)
+        let va = std.simd.f32x8.load_slice(a, aoff + i)
+        let vb = std.simd.f32x8.load_slice(b, boff + i)
         acc = std.simd.f32x8.fma(va, vb, acc)
         i += 8
     }
     std.simd.f32x8.reduce_add(acc)
 }
 
+@overflow(wrap)
 priv fn matvec_q4_0_range(b: [u8], t: Tensor, x: [f32], r0: u64, r1: u64) -> Vec<f32> {
     let blocks = t.cols / 32
     let row_bytes = blocks * 18
@@ -156,7 +197,7 @@ priv fn matvec_q6_k_range(b: [u8], t: Tensor, x: [f32], r0: u64, r1: u64) -> Vec
         let acc = std.simd.f32x8.splat(0.0)
         let k: u64 = 0
         while k < blocks {
-            q6_block(b, base + k * 210, mut block)
+            q6_block(b, base + k * 210, mut block, 0)
             let xb = k * 256
             let s: u64 = 0
             while s < 256 {
@@ -175,22 +216,17 @@ priv fn matvec_q6_k_range(b: [u8], t: Tensor, x: [f32], r0: u64, r1: u64) -> Vec
 
 priv fn matvec_f32_range(b: [u8], t: Tensor, x: [f32], r0: u64, r1: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(r1 - r0)
+    let rowv: Vec<f32> = Vec.filled(t.cols, 0.0)
     let r: u64 = r0
     while r < r1 {
-        let row = r * t.cols * 4 + t.off
-        let rowv: Vec<f32> = Vec.with_capacity(t.cols)
-        let c: u64 = 0
-        while c < t.cols {
-            rowv.push(f32_at(b, row + c * 4))
-            c += 1
-        }
-        out.push(dot_slice(rowv, x, t.cols))
+        dequant_row_into(b, t, r, mut rowv)
+        out.push(dot_at(rowv, 0, x, 0, t.cols))
         r += 1
     }
     out
 }
 
-priv fn concat_parts(move parts: Vec<Vec<f32>>) -> Vec<f32> {
+pub fn concat_parts(move parts: Vec<Vec<f32>>) -> Vec<f32> {
     let total: u64 = 0
     for p in parts {
         total += p.len()
@@ -225,42 +261,162 @@ pub fn matvec(b: [u8], t: Tensor, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks 
     concat_parts(move parts)
 }
 
-pub fn add_bias(b: [u8], t: Tensor, mut v: Vec<f32>) {
+/// Rows [r0, r1) of Y = X * W^T for `n_tok` tokens. Returns [r1-r0][n_tok] (row-major).
+/// Tokens are tiled in blocks of 128: for each block, every weight row is dequantized once
+/// and multiplied against groups of 8 tokens with SIMD. The token block stays in cache.
+@overflow(wrap)
+priv fn matmul_range(b: [u8], t: Tensor, x: [f32], n_tok: u64, r0: u64, r1: u64) -> Vec<f32> {
+    let k = t.cols
+    let rows = r1 - r0
+    let out: Vec<f32> = Vec.filled(rows * n_tok, 0.0)
+    let w: Vec<f32> = Vec.filled(k, 0.0)
+    let tb0: u64 = 0
+    while tb0 < n_tok {
+        let tb1 = std.num.min(n_tok, tb0 + 128)
+        let full = tb0 + ((tb1 - tb0) / 8) * 8
+        let r: u64 = r0
+        while r < r1 {
+            dequant_row_into(b, t, r, mut w)
+            let row = (r - r0) * n_tok
+            let n0: u64 = tb0
+            while n0 < full {
+                let b0 = (n0 + 0) * k
+                let b1 = (n0 + 1) * k
+                let b2 = (n0 + 2) * k
+                let b3 = (n0 + 3) * k
+                let b4 = (n0 + 4) * k
+                let b5 = (n0 + 5) * k
+                let b6 = (n0 + 6) * k
+                let b7 = (n0 + 7) * k
+                let a0 = std.simd.f32x8.splat(0.0)
+                let a1 = std.simd.f32x8.splat(0.0)
+                let a2 = std.simd.f32x8.splat(0.0)
+                let a3 = std.simd.f32x8.splat(0.0)
+                let a4 = std.simd.f32x8.splat(0.0)
+                let a5 = std.simd.f32x8.splat(0.0)
+                let a6 = std.simd.f32x8.splat(0.0)
+                let a7 = std.simd.f32x8.splat(0.0)
+                let kk: u64 = 0
+                while kk < k {
+                    let wv = std.simd.f32x8.load_slice(w, kk)
+                    a0 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b0 + kk), a0)
+                    a1 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b1 + kk), a1)
+                    a2 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b2 + kk), a2)
+                    a3 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b3 + kk), a3)
+                    a4 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b4 + kk), a4)
+                    a5 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b5 + kk), a5)
+                    a6 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b6 + kk), a6)
+                    a7 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, b7 + kk), a7)
+                    kk += 8
+                }
+                out[row + n0 + 0] = std.simd.f32x8.reduce_add(a0)
+                out[row + n0 + 1] = std.simd.f32x8.reduce_add(a1)
+                out[row + n0 + 2] = std.simd.f32x8.reduce_add(a2)
+                out[row + n0 + 3] = std.simd.f32x8.reduce_add(a3)
+                out[row + n0 + 4] = std.simd.f32x8.reduce_add(a4)
+                out[row + n0 + 5] = std.simd.f32x8.reduce_add(a5)
+                out[row + n0 + 6] = std.simd.f32x8.reduce_add(a6)
+                out[row + n0 + 7] = std.simd.f32x8.reduce_add(a7)
+                n0 += 8
+            }
+            let n: u64 = full
+            while n < tb1 {
+                out[row + n] = dot_at(w, 0, x, n * k, k)
+                n += 1
+            }
+            r += 1
+        }
+        tb0 += 128
+    }
+    out
+}
+
+pub fn empty_f32() -> Vec<f32> {
+    []
+}
+
+/// Y = X * W^T for `n_tok` tokens (x is [n_tok][cols]). Returns [n_tok][rows] token-major.
+/// Rows are split over 16 tasks, then the per-task results are merged in token order.
+pub fn matmul(b: [u8], t: Tensor, x: [f32], n_tok: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    if t.rows == 0 || n_tok == 0 {
+        return []
+    }
+    let chunks: u64 = 16
+    let per = (t.rows + chunks - 1) / chunks
+    let parts = std.tasks.for_n_bounded(chunks, chunks, { c =>
+        let r0 = c * per
+        let r1 = std.num.min(t.rows, r0 + per)
+        if r0 >= r1 {
+            empty_f32()
+        } else {
+            matmul_range(b, t, x, n_tok, r0, r1)
+        }
+    })
+    let out: Vec<f32> = Vec.filled(n_tok * t.rows, 0.0)
+    let c: u64 = 0
+    while c < chunks {
+        let r0 = c * per
+        let r1 = std.num.min(t.rows, r0 + per)
+        let lr = r1 - r0
+        let i: u64 = 0
+        while i < lr {
+            let n: u64 = 0
+            while n < n_tok {
+                out[n * t.rows + r0 + i] = parts[c][i * n_tok + n]
+                n += 1
+            }
+            i += 1
+        }
+        c += 1
+    }
+    out
+}
+
+pub fn add_bias_at(b: [u8], t: Tensor, mut v: Vec<f32>, off: u64, n: u64) {
     if t.kind != 0 {
         return
     }
     let i: u64 = 0
-    while i < v.len() {
-        v[i] += f32_at(b, t.off + i * 4)
+    while i < n {
+        v[off + i] += f32_at(b, t.off + i * 4)
         i += 1
     }
 }
 
-/// RMSNorm with an F32 weight tensor.
-pub fn rmsnorm(b: [u8], w: Tensor, x: [f32], eps: f32) -> Vec<f32> {
-    let n = x.len()
+pub fn add_bias(b: [u8], t: Tensor, mut v: Vec<f32>) {
+    add_bias_at(b, t, mut v, 0, v.len())
+}
+
+/// RMSNorm with an F32 weight tensor, on x[off .. off + n].
+pub fn rmsnorm_at(b: [u8], w: Tensor, x: [f32], off: u64, n: u64, eps: f32) -> Vec<f32> {
     let sum: f32 = 0.0
     let i: u64 = 0
     while i < n {
-        sum += x[i] * x[i]
+        let v = x[off + i]
+        sum += v * v
         i += 1
     }
     let scale = 1.0 / std.f32.sqrt(sum / n.to_f32() + eps)
     let out: Vec<f32> = Vec.with_capacity(n)
     i = 0
     while i < n {
-        out.push(x[i] * scale * f32_at(b, w.off + i * 4))
+        out.push(x[off + i] * scale * f32_at(b, w.off + i * 4))
         i += 1
     }
     out
 }
 
-/// Rotary position embedding (Qwen2 / GPT-NeoX style: pairs i and i + head_dim/2).
-pub fn rope(mut v: Vec<f32>, n_heads: u64, pos: u64, inv_freq: [f64], head_dim: u64) {
+/// RMSNorm with an F32 weight tensor.
+pub fn rmsnorm(b: [u8], w: Tensor, x: [f32], eps: f32) -> Vec<f32> {
+    rmsnorm_at(b, w, x, 0, x.len(), eps)
+}
+
+/// Rotary position embedding on v[off .. off + n_heads * head_dim].
+pub fn rope_at(mut v: Vec<f32>, off: u64, n_heads: u64, pos: u64, inv_freq: [f64], head_dim: u64) {
     let half = head_dim / 2
     let h: u64 = 0
     while h < n_heads {
-        let base = h * head_dim
+        let base = off + h * head_dim
         let i: u64 = 0
         while i < half {
             let angle = pos.to_f64() * inv_freq[i]
@@ -275,4 +431,9 @@ pub fn rope(mut v: Vec<f32>, n_heads: u64, pos: u64, inv_freq: [f64], head_dim: 
         }
         h += 1
     }
+}
+
+/// Rotary position embedding (Qwen2 / GPT-NeoX style: pairs i and i + head_dim/2).
+pub fn rope(mut v: Vec<f32>, n_heads: u64, pos: u64, inv_freq: [f64], head_dim: u64) {
+    rope_at(mut v, 0, n_heads, pos, inv_freq, head_dim)
 }

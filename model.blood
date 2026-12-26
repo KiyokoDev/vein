@@ -1,4 +1,5 @@
 /// Qwen2 forward pass: RMSNorm, RoPE, grouped-query attention, SwiGLU MLP.
+/// `forward` runs one token (generation); `forward_batch` runs a prompt in one batch.
 namespace llm
 
 pub struct State {
@@ -34,20 +35,10 @@ pub fn new_state(m: Model, n_ctx: u64) -> State {
     }
 }
 
-priv fn dot_at(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
-    let acc = std.simd.f32x8.splat(0.0)
-    let i: u64 = 0
-    while i < n {
-        let va = std.simd.f32x8.load_slice(a, aoff + i)
-        let vb = std.simd.f32x8.load_slice(b, boff + i)
-        acc = std.simd.f32x8.fma(va, vb, acc)
-        i += 8
-    }
-    std.simd.f32x8.reduce_add(acc)
-}
-
-/// Attention for one layer at the current position; K and V are already in the cache.
-priv fn attention(m: Model, mut st: State, layer: u64, q: [f32]) -> Vec<f32> {
+/// Attention for one layer and one query position; K and V are already in the cache.
+/// `q` is read at q[off .. off + n_head * head_dim].
+@overflow(wrap)
+pub fn attention(m: Model, mut st: State, layer: u64, q: [f32], off: u64, pos: u64) -> Vec<f32> {
     let hd = m.head_dim
     let kv_dim = m.n_kv * hd
     let group = m.n_head / m.n_kv
@@ -57,11 +48,11 @@ priv fn attention(m: Model, mut st: State, layer: u64, q: [f32]) -> Vec<f32> {
     let h: u64 = 0
     while h < m.n_head {
         let kvh = h / group
-        let qoff = h * hd
+        let qoff = off + h * hd
         let kbase_h = kvh * hd
         let maxv: f32 = -1.0e30
         let t: u64 = 0
-        while t <= st.pos {
+        while t <= pos {
             let kbase = layer_off + t * kv_dim + kbase_h
             let s = dot_at(q, qoff, st.kv_k, kbase, hd) * scale
             st.scores[t] = s
@@ -72,7 +63,7 @@ priv fn attention(m: Model, mut st: State, layer: u64, q: [f32]) -> Vec<f32> {
         }
         let sum: f32 = 0.0
         t = 0
-        while t <= st.pos {
+        while t <= pos {
             let e = std.f32.exp(st.scores[t] - maxv)
             st.scores[t] = e
             sum += e
@@ -83,12 +74,12 @@ priv fn attention(m: Model, mut st: State, layer: u64, q: [f32]) -> Vec<f32> {
         while d < hd {
             let acc: f32 = 0.0
             t = 0
-            while t <= st.pos {
+            while t <= pos {
                 let vv = st.kv_v[layer_off + t * kv_dim + kbase_h + d]
                 acc += st.scores[t] * vv
                 t += 1
             }
-            out[qoff + d] = acc * inv
+            out[h * hd + d] = acc * inv
             d += 1
         }
         h += 1
@@ -125,7 +116,7 @@ pub fn forward(m: Model, mut st: State, token: u64) needs { std.tasks.Tasks } {
             i += 1
         }
 
-        let att = attention(m, mut st, layer, qv)
+        let att = attention(m, mut st, layer, qv, 0, st.pos)
         let o = matvec(m.bytes, m.tensors[base + T_O], att)
         i = 0
         while i < m.n_embd {
@@ -151,6 +142,176 @@ pub fn forward(m: Model, mut st: State, token: u64) needs { std.tasks.Tasks } {
         layer += 1
     }
     st.pos += 1
+}
+
+/// Causal attention for prompt tokens t0..t1 at layer `layer`; returns [t1-t0][n_embd].
+@overflow(wrap)
+priv fn attention_tokens(m: Model, kv_k: [f32], kv_v: [f32], n_ctx: u64, layer: u64, q_all: [f32], pos0: u64, t0: u64, t1: u64) -> Vec<f32> {
+    let hd = m.head_dim
+    let kv_dim = m.n_kv * hd
+    let group = m.n_head / m.n_kv
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let layer_off = layer * n_ctx * kv_dim
+    let scores: Vec<f32> = Vec.filled(pos0 + t1, 0.0)
+    let out: Vec<f32> = Vec.with_capacity((t1 - t0) * m.n_embd)
+    let n: u64 = t0
+    while n < t1 {
+        let p = pos0 + n
+        let qbase = n * m.n_embd
+        let h: u64 = 0
+        while h < m.n_head {
+            let kvh = h / group
+            let qoff = qbase + h * hd
+            let kbase_h = kvh * hd
+            let maxv: f32 = -1.0e30
+            let t: u64 = 0
+            while t <= p {
+                let kbase = layer_off + t * kv_dim + kbase_h
+                let s = dot_at(q_all, qoff, kv_k, kbase, hd) * scale
+                scores[t] = s
+                if s > maxv {
+                    maxv = s
+                }
+                t += 1
+            }
+            let sum: f32 = 0.0
+            t = 0
+            while t <= p {
+                let e = std.f32.exp(scores[t] - maxv)
+                scores[t] = e
+                sum += e
+                t += 1
+            }
+            let inv = 1.0 / sum
+            let d: u64 = 0
+            while d < hd {
+                let acc: f32 = 0.0
+                t = 0
+                while t <= p {
+                    let vv = kv_v[layer_off + t * kv_dim + kbase_h + d]
+                    acc += scores[t] * vv
+                    t += 1
+                }
+                out.push(acc * inv)
+                d += 1
+            }
+            h += 1
+        }
+        n += 1
+    }
+    out
+}
+
+/// Attention for all prompt tokens, split over 16 tasks by token range.
+@overflow(wrap)
+priv fn attention_batch(m: Model, kv_k: [f32], kv_v: [f32], n_ctx: u64, layer: u64, q_all: [f32], pos0: u64, n_tok: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let chunks: u64 = 16
+    let per = (n_tok + chunks - 1) / chunks
+    let parts = std.tasks.for_n_bounded(chunks, chunks, { c =>
+        let t0 = c * per
+        let t1 = std.num.min(n_tok, t0 + per)
+        if t0 >= t1 {
+            empty_f32()
+        } else {
+            attention_tokens(m, kv_k, kv_v, n_ctx, layer, q_all, pos0, t0, t1)
+        }
+    })
+    concat_parts(move parts)
+}
+
+/// Run `n_tok` prompt tokens at once (batched matmuls). The KV cache gets all of them,
+/// st.x becomes the last token's hidden state, and st.pos moves by n_tok.
+pub fn forward_batch(m: Model, mut st: State, ids: [u64], n_tok: u64) needs { std.tasks.Tasks } {
+    let nl = m.n_layers
+    let ne = m.n_embd
+    let nf = m.n_ff
+    let kv_dim = m.n_kv * m.head_dim
+    let pos0 = st.pos
+    // Embeddings for all tokens: x_all is [n_tok][ne].
+    let x_all: Vec<f32> = Vec.with_capacity(n_tok * ne)
+    let t_emb = m.tensors[nl * PER_LAYER]
+    let n: u64 = 0
+    while n < n_tok {
+        let row = dequant_row(m.bytes, t_emb, ids[n])
+        for v in row {
+            x_all.push(v)
+        }
+        n += 1
+    }
+    let layer: u64 = 0
+    while layer < nl {
+        let base = layer * PER_LAYER
+        // Attention norm for every token.
+        let h_all: Vec<f32> = Vec.with_capacity(n_tok * ne)
+        n = 0
+        while n < n_tok {
+            let h = rmsnorm_at(m.bytes, m.tensors[base + T_ATTN_NORM], x_all, n * ne, ne, m.eps)
+            for v in h {
+                h_all.push(v)
+            }
+            n += 1
+        }
+        let q_all = matmul(m.bytes, m.tensors[base + T_Q], h_all, n_tok)
+        let k_all = matmul(m.bytes, m.tensors[base + T_K], h_all, n_tok)
+        let v_all = matmul(m.bytes, m.tensors[base + T_V], h_all, n_tok)
+        n = 0
+        while n < n_tok {
+            let p = pos0 + n
+            add_bias_at(m.bytes, m.tensors[base + T_Q_BIAS], mut q_all, n * ne, ne)
+            rope_at(mut q_all, n * ne, m.n_head, p, st.inv_freq, m.head_dim)
+            add_bias_at(m.bytes, m.tensors[base + T_K_BIAS], mut k_all, n * kv_dim, kv_dim)
+            rope_at(mut k_all, n * kv_dim, m.n_kv, p, st.inv_freq, m.head_dim)
+            add_bias_at(m.bytes, m.tensors[base + T_V_BIAS], mut v_all, n * kv_dim, kv_dim)
+            let cache_off = (layer * st.n_ctx + p) * kv_dim
+            let i: u64 = 0
+            while i < kv_dim {
+                st.kv_k[cache_off + i] = k_all[n * kv_dim + i]
+                st.kv_v[cache_off + i] = v_all[n * kv_dim + i]
+                i += 1
+            }
+            n += 1
+        }
+        // Causal attention for all prompt tokens (parallel over token ranges).
+        let att_all = attention_batch(m, st.kv_k, st.kv_v, st.n_ctx, layer, q_all, pos0, n_tok)
+        let o_all = matmul(m.bytes, m.tensors[base + T_O], att_all, n_tok)
+        let i2: u64 = 0
+        while i2 < n_tok * ne {
+            x_all[i2] += o_all[i2]
+            i2 += 1
+        }
+        // MLP for every token.
+        let h2_all: Vec<f32> = Vec.with_capacity(n_tok * ne)
+        n = 0
+        while n < n_tok {
+            let h = rmsnorm_at(m.bytes, m.tensors[base + T_FFN_NORM], x_all, n * ne, ne, m.eps)
+            for v in h {
+                h2_all.push(v)
+            }
+            n += 1
+        }
+        let gate_all = matmul(m.bytes, m.tensors[base + T_GATE], h2_all, n_tok)
+        let up_all = matmul(m.bytes, m.tensors[base + T_UP], h2_all, n_tok)
+        i2 = 0
+        while i2 < n_tok * nf {
+            let g = gate_all[i2]
+            gate_all[i2] = g / (1.0 + std.f32.exp(-g)) * up_all[i2]
+            i2 += 1
+        }
+        let down_all = matmul(m.bytes, m.tensors[base + T_DOWN], gate_all, n_tok)
+        i2 = 0
+        while i2 < n_tok * ne {
+            x_all[i2] += down_all[i2]
+            i2 += 1
+        }
+        layer += 1
+    }
+    let last = (n_tok - 1) * ne
+    let i: u64 = 0
+    while i < ne {
+        st.x[i] = x_all[last + i]
+        i += 1
+    }
+    st.pos = pos0 + n_tok
 }
 
 /// Final norm and output projection for the current position.
