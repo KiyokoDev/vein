@@ -116,4 +116,6 @@ History of pp512 on this machine:
 
 ## License
 
-MIT License (No Claude). See [LICENSE](LICENSE).
+MIT + NO CLAUDE License (MITNC-1.0), SPDX `LicenseRef-MITNC-1.0`. See [LICENSE](LICENSE).
+The license text is the official MITNC-1.0 text from
+[the-shop/mitnc](https://github.com/the-shop/mitnc) with this project's copyright holder.
