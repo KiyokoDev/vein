@@ -130,8 +130,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             while i < n_gen {
                 gen.push(next)
                 if g is .Some(gv) {
-                    let lg = gpu_token(m, mut st, gv, next)?
-                    next = argmax(lg)
+                    next = gpu_token(m, mut st, gv, next)?
                 } else {
                     forward(m, mut st, next)
                     next = argmax(logits(m, st))
@@ -223,8 +222,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
                 } else {
                     gen.push(next)
                     if g is .Some(gv) {
-                        let lg = gpu_token(m, mut st, gv, next)?
-                        next = argmax(lg)
+                        next = gpu_token(m, mut st, gv, next)?
                     } else {
                         forward(m, mut st, next)
                         next = argmax(logits(m, st))
@@ -277,8 +275,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             while k < n_gen {
                 out.push(next)
                 if g is .Some(gv) {
-                    let lg = gpu_token(m, mut st, gv, next)?
-                    next = argmax(lg)
+                    next = gpu_token(m, mut st, gv, next)?
                 } else {
                     forward(m, mut st, next)
                     next = argmax(logits(m, st))
