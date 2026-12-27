@@ -85,17 +85,17 @@ the CPU.
 
 | Test | llama.cpp CPU | vein CPU | vein CPU native | vein GPU |
 |---|---:|---:|---:|---:|
-| pp512 | 132-163 t/s | 33-43 t/s | 39.1 t/s | 126-128 t/s |
-| tg128 | 3.5-7.9 t/s | 3.5-5.4 t/s | 3.1 t/s | 91-93 t/s |
-| pp16 | 53-75 t/s | 25-33 t/s | | 134-138 t/s |
-| tg8 | 5.3-9.3 t/s | 4.0-5.6 t/s | | 96-98 t/s |
+| pp512 | 132-163 t/s | 33-43 t/s | 39.1 t/s | 123-126 t/s |
+| tg128 | 3.5-7.9 t/s | 3.5-5.4 t/s | 3.1 t/s | 96-98 t/s |
+| pp16 | 53-75 t/s | 25-33 t/s | | 131-136 t/s |
+| tg8 | 5.3-9.3 t/s | 4.0-5.6 t/s | | 98-101 t/s |
 | Peak RSS (512/128 run) | 3566 MB | 2031 MB | 2031 MB | 500 MB |
 | Host RSS after setup | - | 2031 MB | 2031 MB | 214-285 MB |
 | Model load | ~0.6 s | 0.30 s | 0.32 s | 0.03 s + 0.56-1.1 s GPU setup |
 
 GPU setup time is OpenCL kernel compile and streaming the 1.9 GB of weights from the
 file into video memory with repacking. In `text` mode on a 36-token chat prompt:
-164 t/s prompt, 96 t/s generation.
+159-162 t/s prompt, 96-98 t/s generation.
 
 GPU memory: video memory holds the repacked Q4_0 weights and the Q6_K output layer
 (about 1.9 GB) plus the KV cache and activation scratch (about 0.1 GB at 512+128
@@ -128,8 +128,8 @@ Each generated token must read all model weights once: 1.7357 GB of Q4_0 matrice
 20 passes) measures 209-223 GB/s on this GPU. So the lower bound is 1.991 / 0.223 =
 8.9 ms per token (at 0.209 GB/s: 9.5 ms), a ceiling of 105-112 tokens/s for this model
 on this GPU. 500 tokens/s would need 1.991 GB * 500 = 995 GB/s, 4.5x the measured read
-bandwidth and 3.9x the 256 GB/s memory bus spec. Measured vein speed is 92-98 tokens/s,
-86-94% of that ceiling. Batching does not help single-stream chat: token N+1 depends
+bandwidth and 3.9x the 256 GB/s memory bus spec. Measured vein speed is 96-101 tokens/s,
+86-96% of that ceiling. Batching does not help single-stream chat: token N+1 depends
 on token N.
 
 ## Notes
@@ -151,13 +151,15 @@ on token N.
   weights with coalesced loads. Q, K and V share one buffer; gate and up share one. The
   Q6_K output layer is repacked into a chunked layout with coalesced 16-byte loads.
   Kernels: `q4_gemm` (prompt tokens, 16 per group), `q4_gemv` (one token, optional
-  residual add), `q6_gemv` (output layer), `argmaxf`.
+  residual add), `q6_gemv` (output layer), `rmsnorm`, `attnsplit`, `attncombine`,
+  `silu_mul`, `argmax1` and `argmax2` (two-stage argmax).
 - Full-GPU generation path: for each token the host builds one command stream over all
-  36 layers that does RMSNorm, bias + RoPE, attention, SwiGLU, residual adds, KV cache
-  updates, the Q6_K output layer and argmax. Only the input token, the RoPE sin/cos
-  table and the final argmax index cross the bus. Attention is split over the context
-  into 8 chunks with 4 query heads per workgroup, then partial softmax results are
-  combined. Prompt processing uses the GPU only for the matrix products (grouped QKV
+  36 layers that does RMSNorm, attention (with fused bias + RoPE and KV cache update),
+  SwiGLU, residual adds, the Q6_K output layer and argmax. Only the input token, the
+  RoPE sin/cos table and the final argmax index cross the bus. Attention is split over
+  the context into 8 chunks with 4 query heads per workgroup; it loads K as float4
+  vectors, applies the query bias + RoPE in shared memory and writes the new K/V entry,
+  then partial softmax results are combined. Prompt processing uses the GPU only for the matrix products (grouped QKV
   and gate/up launches); norm, RoPE, attention and SiLU stay on the CPU for the prompt.
   The full-GPU path supports context lengths up to 4096 and assumes head_dim 128 with
   8 query heads per KV head (Qwen2.5-3B shape). GPU runs gave the same token ids as CPU

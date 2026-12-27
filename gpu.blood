@@ -245,15 +245,21 @@ __kernel void q6_gemv(__global const uchar* w, __global const float* x, __global
     }
 }
 
-__kernel void argmaxf(__global const float* x, __global ulong* out, const uint n) {
+__kernel void argmax1(__global const float* x, __global float* pv, __global uint* pi, const uint n, const uint step) {
+    uint g = get_group_id(0);
     uint lid = get_local_id(0);
+    uint start = g * step;
+    uint end = start + step;
+    if (end > n) end = n;
     float bv = -1.0e38f;
     uint bi = 0u;
-    for (uint i = lid; i < n; i += 256u) {
-        float v = x[i];
-        if (v > bv) {
-            bv = v;
-            bi = i;
+    if (start < end) {
+        for (uint i = start + lid; i < end; i += 256u) {
+            float v = x[i];
+            if (v > bv) {
+                bv = v;
+                bi = i;
+            }
         }
     }
     __local float lv[256];
@@ -272,12 +278,54 @@ __kernel void argmaxf(__global const float* x, __global ulong* out, const uint n
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    if (lid == 0u) out[0] = (ulong)li[0];
+    if (lid == 0u) {
+        pv[g] = lv[0];
+        pi[g] = li[0];
+    }
+}
+
+__kernel void argmax2(__global const float* pv, __global const uint* pi, __global ulong* out, const uint ng) {
+    if (get_local_id(0) != 0u) return;
+    float bv = -1.0e38f;
+    uint bi = 0u;
+    for (uint g = 0; g < ng; g++) {
+        float v = pv[g];
+        uint i = pi[g];
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    out[0] = (ulong)bi;
 }
 
 __kernel void rmsnorm(__global const float* x, __global const float* w, __global float* out, const uint woff, const uint n, const float eps) {
     __local float red[256];
     uint tid = get_local_id(0);
+    if (n == 2048u) {
+        float v[8];
+        float s = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            uint i = tid + (uint)k * 256u;
+            float xv = x[i];
+            v[k] = xv;
+            s += xv * xv;
+        }
+        red[tid] = s;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint st = 128u; st > 0u; st >>= 1) {
+            if (tid < st) red[tid] += red[tid + st];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float sc = 1.0f / sqrt(red[0] / (float)n + eps);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            uint i = tid + (uint)k * 256u;
+            out[i] = v[k] * sc * w[woff + i];
+        }
+        return;
+    }
     float s = 0.0f;
     for (uint i = tid; i < n; i += 256u) {
         float v = x[i];
@@ -293,42 +341,7 @@ __kernel void rmsnorm(__global const float* x, __global const float* w, __global
     for (uint i = tid; i < n; i += 256u) out[i] = x[i] * scale * w[woff + i];
 }
 
-__kernel void qpost(__global const float* qkv, __global const float* w, const uint boff, __global const double* sc, __global float* qrope, __global float* kvbuf, const ulong kbase, const ulong vbase, const uint pos, const uint ne, const uint kv, const uint n_head, const uint n_kv, const uint hd) {
-    uint tid = get_global_id(0);
-    uint hf = hd >> 1;
-    uint qpairs = n_head * hf;
-    if (tid < qpairs) {
-        uint h = tid / hf;
-        uint i = tid % hf;
-        uint o = h * hd + i;
-        double v0 = (double)(qkv[o] + w[boff + o]);
-        double v1 = (double)(qkv[o + hf] + w[boff + o + hf]);
-        double sn = sc[i];
-        double cs = sc[hf + i];
-        qrope[o] = (float)(v0 * cs - v1 * sn);
-        qrope[o + hf] = (float)(v0 * sn + v1 * cs);
-    }
-    uint kpairs = n_kv * hf;
-    if (tid < kpairs) {
-        uint h = tid / hf;
-        uint i = tid % hf;
-        uint o = h * hd + i;
-        uint src = ne + o;
-        double v0 = (double)(qkv[src] + w[boff + ne + o]);
-        double v1 = (double)(qkv[src + hf] + w[boff + ne + o + hf]);
-        double sn = sc[i];
-        double cs = sc[hf + i];
-        ulong dst = kbase + (ulong)pos * (ulong)kv + (ulong)o;
-        kvbuf[dst] = (float)(v0 * cs - v1 * sn);
-        kvbuf[dst + (ulong)hf] = (float)(v0 * sn + v1 * cs);
-    }
-    if (tid < kv) {
-        ulong dst = vbase + (ulong)pos * (ulong)kv + (ulong)tid;
-        kvbuf[dst] = qkv[ne + kv + tid] + w[boff + ne + kv + tid];
-    }
-}
-
-__kernel void attnsplit(__global const float* q, __global const float* kvbuf, __global float* outp, __global float* outml, const ulong kbase, const ulong vbase, const uint pos, const uint n_head, const uint n_kv, const uint hd, const uint kv, const float scale, const uint chunks, __global float* out, const uint single) {
+__kernel void attnsplit(__global const float* qraw, __global float* kvbuf, __global float* outp, __global float* outml, __global const float* w, __global const double* sc, const ulong kbase, const ulong vbase, const uint pos, const uint ne, const uint n_head, const uint n_kv, const uint hd, const uint kv, const float scale, const uint chunks, __global float* out, const uint single, const uint boff) {
     uint gid = get_group_id(0);
     uint c = gid % chunks;
     uint rest = gid / chunks;
@@ -340,6 +353,7 @@ __kernel void attnsplit(__global const float* q, __global const float* kvbuf, __
     uint group = n_head / n_kv;
     if (group != 8u || r >= 4u) return;
     uint h = kvh * group + sub * 4u + r;
+    uint hf = hd >> 1;
     ulong kb = kbase + (ulong)kvh * (ulong)hd;
     ulong vb = vbase + (ulong)kvh * (ulong)hd;
     uint nt = pos + 1u;
@@ -350,19 +364,50 @@ __kernel void attnsplit(__global const float* q, __global const float* kvbuf, __
     uint L = (end > start) ? (end - start) : 0u;
     __local float scs[4][512];
     __local float red[4][128];
-    __global const float* qp = q + h * hd;
+    __local float ql[4][128];
+    if (lane < hf) {
+        uint o = h * hd + lane;
+        double v0 = (double)(qraw[o] + w[boff + o]);
+        double v1 = (double)(qraw[o + hf] + w[boff + o + hf]);
+        double sn = sc[lane];
+        double cs = sc[hf + lane];
+        ql[r][lane] = (float)(v0 * cs - v1 * sn);
+        ql[r][lane + hf] = (float)(v0 * sn + v1 * cs);
+    }
+    if (pos >= start && pos < end && r == 0) {
+        if (lane < hf) {
+            uint o = kvh * hd + lane;
+            uint src = ne + o;
+            double v0 = (double)(qraw[src] + w[boff + ne + o]);
+            double v1 = (double)(qraw[src + hf] + w[boff + ne + o + hf]);
+            double sn = sc[lane];
+            double cs = sc[hf + lane];
+            ulong dst = kbase + (ulong)pos * (ulong)kv + (ulong)o;
+            kvbuf[dst] = (float)(v0 * cs - v1 * sn);
+            kvbuf[dst + (ulong)hf] = (float)(v0 * sn + v1 * cs);
+        }
+        if (lane < hd) {
+            uint o = kvh * hd + lane;
+            ulong dst = vbase + (ulong)pos * (ulong)kv + (ulong)o;
+            kvbuf[dst] = qraw[ne + kv + o] + w[boff + ne + kv + o];
+        }
+    }
+    mem_fence(CLK_GLOBAL_MEM_FENCE);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    barrier(CLK_GLOBAL_MEM_FENCE);
     float mx = -1.0e30f;
     for (uint idx = lane; idx < L; idx += 128u) {
-        __global const float* kp = kvbuf + kb + (ulong)(start + idx) * (ulong)kv;
+        __global const float4* kp4 = (__global const float4*)(kvbuf + kb + (ulong)(start + idx) * (ulong)kv);
         float s0 = 0.0f;
         float s1 = 0.0f;
         float s2 = 0.0f;
         float s3 = 0.0f;
-        for (uint j = 0; j < hd; j += 4u) {
-            s0 += qp[j] * kp[j];
-            s1 += qp[j + 1u] * kp[j + 1u];
-            s2 += qp[j + 2u] * kp[j + 2u];
-            s3 += qp[j + 3u] * kp[j + 3u];
+        for (uint j = 0; j < (hd >> 2); j++) {
+            float4 a = kp4[j];
+            s0 += a.x * ql[r][j * 4u];
+            s1 += a.y * ql[r][j * 4u + 1u];
+            s2 += a.z * ql[r][j * 4u + 2u];
+            s3 += a.w * ql[r][j * 4u + 3u];
         }
         float s = (s0 + s1 + s2 + s3) * scale;
         scs[r][idx] = s;
@@ -459,9 +504,11 @@ pub struct Gpu {
     k_q4v: u64,
     k_q6: u64,
     k_argmax: u64,
+    k_argmax2: u64,
     b_arg: u64,
+    b_pv: u64,
+    b_pi: u64,
     k_rms: u64,
-    k_qpost: u64,
     k_silu: u64,
     x_buf: u64,
     y_buf: u64,
@@ -573,13 +620,13 @@ pub fn gpu_init(m: Model, n_ctx: u64, fd: i32) -> Gpu needs { OpenCl, std.os.Lib
     let k_q4 = OpenCl.clCreateKernel(prog, c"q4_gemm", err)
     let k_q4v = OpenCl.clCreateKernel(prog, c"q4_gemv", err)
     let k_q6 = OpenCl.clCreateKernel(prog, c"q6_gemv", err)
-    let k_argmax = OpenCl.clCreateKernel(prog, c"argmaxf", err)
+    let k_argmax = OpenCl.clCreateKernel(prog, c"argmax1", err)
+    let k_argmax2 = OpenCl.clCreateKernel(prog, c"argmax2", err)
     let k_rms = OpenCl.clCreateKernel(prog, c"rmsnorm", err)
-    let k_qpost = OpenCl.clCreateKernel(prog, c"qpost", err)
     let k_asplit = OpenCl.clCreateKernel(prog, c"attnsplit", err)
     let k_acomb = OpenCl.clCreateKernel(prog, c"attncombine", err)
     let k_silu = OpenCl.clCreateKernel(prog, c"silu_mul", err)
-    if k_pack == 0 || k_q6pk == 0 || k_q4 == 0 || k_q4v == 0 || k_q6 == 0 || k_argmax == 0 || k_rms == 0 || k_qpost == 0 || k_silu == 0 || k_asplit == 0 || k_acomb == 0 {
+    if k_pack == 0 || k_q6pk == 0 || k_q4 == 0 || k_q4v == 0 || k_q6 == 0 || k_argmax == 0 || k_argmax2 == 0 || k_rms == 0 || k_silu == 0 || k_asplit == 0 || k_acomb == 0 {
         fail Error { msg: "opencl: kernel lookup failed" }
     }
     let nl = m.n_layers
@@ -732,7 +779,9 @@ pub fn gpu_init(m: Model, n_ctx: u64, fd: i32) -> Gpu needs { OpenCl, std.os.Lib
     let b_ap = OpenCl.clCreateBuffer(ctx, 4, m.n_head * 8 * m.head_dim * 4, 0, mem_err)
     let b_aml = OpenCl.clCreateBuffer(ctx, 4, m.n_head * 8 * 2 * 4, 0, mem_err)
     let b_arg = OpenCl.clCreateBuffer(ctx, 4, 8, 0, mem_err)
-    if b_kv == 0 || b_x == 0 || b_h == 0 || b_q == 0 || b_att == 0 || b_gate == 0 || b_sc == 0 || b_ap == 0 || b_aml == 0 || b_arg == 0 {
+    let b_pv = OpenCl.clCreateBuffer(ctx, 4, 64 * 4, 0, mem_err)
+    let b_pi = OpenCl.clCreateBuffer(ctx, 4, 64 * 4, 0, mem_err)
+    if b_kv == 0 || b_x == 0 || b_h == 0 || b_q == 0 || b_att == 0 || b_gate == 0 || b_sc == 0 || b_ap == 0 || b_aml == 0 || b_arg == 0 || b_pv == 0 || b_pi == 0 {
         fail Error { msg: "opencl: gpu scratch buffer failed" }
     }
     let xf = n_ctx * std.num.max(max_k_of(m), ne)
@@ -755,9 +804,11 @@ pub fn gpu_init(m: Model, n_ctx: u64, fd: i32) -> Gpu needs { OpenCl, std.os.Lib
         k_q4v: k_q4v,
         k_q6: k_q6,
         k_argmax: k_argmax,
+        k_argmax2: k_argmax2,
         b_arg: b_arg,
+        b_pv: b_pv,
+        b_pi: b_pi,
         k_rms: k_rms,
-        k_qpost: k_qpost,
         k_silu: k_silu,
         x_buf: x_buf,
         y_buf: y_buf,
@@ -1008,17 +1059,12 @@ pub fn gpu_token(m: Model, mut st: State, g: Gpu, token: u64) -> u64 needs { Ope
         fail Error { msg: "opencl: input upload failed" }
     }
     // RoPE sin/cos for this position (computed in f64 on the host, same as CPU path).
-    let sc: Vec<f64> = Vec.with_capacity(hd)
+    let sc: Vec<f64> = Vec.filled(hd, 0.0)
     let i0: u64 = 0
     while i0 < hf {
         let pair = std.f64.sin_cos(pos.to_f64() * st.inv_freq[i0])
-        sc.push(pair.0)
-        i0 += 1
-    }
-    i0 = 0
-    while i0 < hf {
-        let pair = std.f64.sin_cos(pos.to_f64() * st.inv_freq[i0])
-        sc.push(pair.1)
+        sc[i0] = pair.0
+        sc[hf + i0] = pair.1
         i0 += 1
     }
     let swrc = OpenCl.clEnqueueWriteBufferF64(g.queue, g.b_sc, 1, 0, hd * 8, sc, 0, 0, 0)
@@ -1030,7 +1076,6 @@ pub fn gpu_token(m: Model, mut st: State, g: Gpu, token: u64) -> u64 needs { Ope
     let scale = 1.0 / std.f32.sqrt(hd.to_f32())
     let rms = g.k_rms
     let qv = g.k_q4v
-    let qp = g.k_qpost
     let asp = g.k_asplit
     let acb = g.k_acomb
     let chunks: u64 = 8
@@ -1072,38 +1117,26 @@ pub fn gpu_token(m: Model, mut st: State, g: Gpu, token: u64) -> u64 needs { Ope
         errc += set_u64(qv, 8, g.b_x)
         errc += set_u32(qv, 9, 0)
         errc += run1(g.queue, qv, ((qkv_rows + 31) / 32) * 256, 256)
-        // qpost: bias + rope + KV cache
-        errc += set_u64(qp, 0, g.y_buf)
-        errc += set_u64(qp, 1, g.b_norm)
-        errc += set_u32(qp, 2, (woff + 2 * ne).to_u32())
-        errc += set_u64(qp, 3, g.b_sc)
-        errc += set_u64(qp, 4, g.b_q)
-        errc += set_u64(qp, 5, g.b_kv)
-        errc += set_u64(qp, 6, kbase)
-        errc += set_u64(qp, 7, vbase)
-        errc += set_u32(qp, 8, pos.to_u32())
-        errc += set_u32(qp, 9, ne.to_u32())
-        errc += set_u32(qp, 10, kv.to_u32())
-        errc += set_u32(qp, 11, g.n_head.to_u32())
-        errc += set_u32(qp, 12, g.n_kv.to_u32())
-        errc += set_u32(qp, 13, hd.to_u32())
-        errc += run1(g.queue, qp, 2048, 64)
-        // attention: split over context chunks, then combine
-        errc += set_u64(asp, 0, g.b_q)
+        // fused qpost + attention: bias/rope/KV write inside attention
+        errc += set_u64(asp, 0, g.y_buf)
         errc += set_u64(asp, 1, g.b_kv)
         errc += set_u64(asp, 2, g.b_ap)
         errc += set_u64(asp, 3, g.b_aml)
-        errc += set_u64(asp, 4, kbase)
-        errc += set_u64(asp, 5, vbase)
-        errc += set_u32(asp, 6, pos.to_u32())
-        errc += set_u32(asp, 7, g.n_head.to_u32())
-        errc += set_u32(asp, 8, g.n_kv.to_u32())
-        errc += set_u32(asp, 9, hd.to_u32())
-        errc += set_u32(asp, 10, kv.to_u32())
-        errc += set_f32(asp, 11, scale)
-        errc += set_u32(asp, 12, chunks.to_u32())
-        errc += set_u64(asp, 13, g.b_att)
-        errc += set_u32(asp, 14, single.to_u32())
+        errc += set_u64(asp, 4, g.b_norm)
+        errc += set_u64(asp, 5, g.b_sc)
+        errc += set_u64(asp, 6, kbase)
+        errc += set_u64(asp, 7, vbase)
+        errc += set_u32(asp, 8, pos.to_u32())
+        errc += set_u32(asp, 9, ne.to_u32())
+        errc += set_u32(asp, 10, g.n_head.to_u32())
+        errc += set_u32(asp, 11, g.n_kv.to_u32())
+        errc += set_u32(asp, 12, hd.to_u32())
+        errc += set_u32(asp, 13, kv.to_u32())
+        errc += set_f32(asp, 14, scale)
+        errc += set_u32(asp, 15, chunks.to_u32())
+        errc += set_u64(asp, 16, g.b_att)
+        errc += set_u32(asp, 17, single.to_u32())
+        errc += set_u32(asp, 18, (woff + 2 * ne).to_u32())
         errc += OpenCl.clEnqueueNDRangeKernel(g.queue, asp, 1, .None, agl, all, 0, 0, 0)
         if single == 0 {
             errc += set_u64(acb, 0, g.b_ap)
@@ -1187,10 +1220,19 @@ pub fn gpu_token(m: Model, mut st: State, g: Gpu, token: u64) -> u64 needs { Ope
     e2 += set_u32(q6, 4, m.vocab.to_u32())
     e2 += set_u32(q6, 5, 0)
     e2 += run1(g.queue, q6, ((m.vocab + 31) / 32) * 128, 128)
+    let ng: u64 = 64
+    let astep = (m.vocab + ng - 1) / ng
     e2 += set_u64(g.k_argmax, 0, g.y_buf)
-    e2 += set_u64(g.k_argmax, 1, g.b_arg)
-    e2 += set_u32(g.k_argmax, 2, m.vocab.to_u32())
-    e2 += run1(g.queue, g.k_argmax, 256, 256)
+    e2 += set_u64(g.k_argmax, 1, g.b_pv)
+    e2 += set_u64(g.k_argmax, 2, g.b_pi)
+    e2 += set_u32(g.k_argmax, 3, m.vocab.to_u32())
+    e2 += set_u32(g.k_argmax, 4, astep.to_u32())
+    e2 += run1(g.queue, g.k_argmax, ng * 256, 256)
+    e2 += set_u64(g.k_argmax2, 0, g.b_pv)
+    e2 += set_u64(g.k_argmax2, 1, g.b_pi)
+    e2 += set_u64(g.k_argmax2, 2, g.b_arg)
+    e2 += set_u32(g.k_argmax2, 3, ng.to_u32())
+    e2 += run1(g.queue, g.k_argmax2, 32, 32)
     if e2 != 0 {
         fail Error { msg: "opencl: output launch failed" }
     }
