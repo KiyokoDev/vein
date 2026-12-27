@@ -1,7 +1,7 @@
 # vein
 
 A small LLM inference engine written in pure [Blood](https://github.com/anomalyco/blood).
-It runs Qwen2.5-3B-Instruct (q4_0) GGUF files on the CPU and has no C or C++ code.
+It runs Qwen2.5-3B-Instruct (q4_0) GGUF files on the CPU, or on a GPU through OpenCL, and has no C or C++ code.
 
 ## Features
 
@@ -12,8 +12,9 @@ It runs Qwen2.5-3B-Instruct (q4_0) GGUF files on the CPU and has no C or C++ cod
 - Quantized kernels for Q4_0, Q6_K and F32, using SIMD `f32x8`.
 - Threaded matrix-vector and matrix-matrix products.
 - Batched prompt pass: all prompt tokens run through each layer at once.
-- Optional GPU backend through OpenCL: Q4_0 and Q6_K matrix products run on the GPU
-  (weights stay in video memory), rest of the layer stays on the CPU.
+- Optional GPU backend through OpenCL: weights stay in video memory. Prompt matrix
+  products run on the GPU, and generation runs fully on the GPU (all layer operations,
+  KV cache and output layer).
 - CLI with text prompts, greedy generation, a token-id benchmark and a tokenizer mode.
 
 ## Requirements
@@ -78,28 +79,30 @@ CPU only, 16 threads on an AMD Ryzen 7 7840HS, 27 GB RAM.
 Model: Qwen2.5-3B-Instruct q4_0 (1.86 GiB).
 llama.cpp reference: `llama-bench` build 13368, `-ngl 0 -t 16`.
 Each test runs alone (no other heavy work on the machine).
-GPU numbers: `--gpu` on an NVIDIA GeForce RTX 4070 Laptop GPU (8 GB), CPU for the rest.
+GPU numbers: `--gpu` on an NVIDIA GeForce RTX 4070 Laptop GPU (8 GB). Generation runs
+fully on the GPU; the prompt pass runs the matrix products on the GPU and attention on
+the CPU.
 
 | Test | llama.cpp CPU | vein CPU | vein CPU native | vein GPU |
 |---|---:|---:|---:|---:|
-| pp512 | 132-163 t/s | 33-43 t/s | 39.1 t/s | 111-113 t/s |
-| tg128 | 3.5-7.9 t/s | 3.5-5.4 t/s | 3.1 t/s | 31.8-32.4 t/s |
-| pp16 | 53-75 t/s | 25-33 t/s | | 101-102 t/s |
-| tg8 | 5.3-9.3 t/s | 4.0-5.6 t/s | | 42-43 t/s |
-| Peak RSS (512/128 run) | 3566 MB | 2031 MB | 2031 MB | 2279 MB |
-| Host RSS after setup | - | 2031 MB | 2031 MB | 202-284 MB |
-| Model load | ~0.6 s | 0.30 s | 0.32 s | 0.30 s + 0.55-0.92 s GPU setup |
+| pp512 | 132-163 t/s | 33-43 t/s | 39.1 t/s | 126-128 t/s |
+| tg128 | 3.5-7.9 t/s | 3.5-5.4 t/s | 3.1 t/s | 91-93 t/s |
+| pp16 | 53-75 t/s | 25-33 t/s | | 134-138 t/s |
+| tg8 | 5.3-9.3 t/s | 4.0-5.6 t/s | | 96-98 t/s |
+| Peak RSS (512/128 run) | 3566 MB | 2031 MB | 2031 MB | 500 MB |
+| Host RSS after setup | - | 2031 MB | 2031 MB | 214-285 MB |
+| Model load | ~0.6 s | 0.30 s | 0.32 s | 0.03 s + 0.56-1.1 s GPU setup |
 
-GPU setup time is OpenCL kernel compile, the 1.9 GB weight upload to video memory and
-the GPU weight repack. In `text` mode on a 36-token chat prompt: 138 t/s prompt,
-42 t/s generation.
+GPU setup time is OpenCL kernel compile and streaming the 1.9 GB of weights from the
+file into video memory with repacking. In `text` mode on a 36-token chat prompt:
+164 t/s prompt, 96 t/s generation.
 
 GPU memory: video memory holds the repacked Q4_0 weights and the Q6_K output layer
-(about 1.9 GB) plus about 0.1 GB of activation scratch (sized by the context length).
-Host RAM after setup is 202-284 MB: `compact_for_gpu` copies the embedding table,
-norms, biases and tokenizer data into a smaller buffer and drops the weight bytes from
-host memory. Peak RSS is still about 2.3 GB because `load` reads the whole GGUF file
-before the upload.
+(about 1.9 GB) plus the KV cache and activation scratch (about 0.1 GB at 512+128
+context). Host RAM after setup is 214-285 MB and peak RSS is 500 MB (512/128 run):
+`load_gpu` reads only the tensor header, tokenizer and small tensors (embedding, norms,
+biases; 176 MB) into host memory, and streams the weight tensors from the file in 8 MB
+chunks during GPU setup. The weight bytes never fully live in host memory.
 
 Note: numbers move a lot on this laptop between runs (llama-bench itself reported pp512
 from 132 to 163 t/s and tg128 from 3.46 to 7.93 t/s; pp16 from 52.8 to 75.0 t/s).
@@ -116,6 +119,18 @@ History of pp512 on this machine:
 | 4-row x 4-token matmul inner loop | 33.2 t/s (39.1 native) |
 | OpenCL GPU backend | 63.6 t/s |
 | Grouped QKV/gate+up launches, repacked Q4_0 kernels | 111-113 t/s |
+| Full-GPU token path, repacked Q6_K, split GPU attention | 126-128 t/s |
+
+## Speed limit on this GPU
+
+Each generated token must read all model weights once: 1.7357 GB of Q4_0 matrices plus
+0.2553 GB of Q6_K output layer = 1.991 GB. A read-only OpenCL benchmark (1991 MB buffer,
+20 passes) measures 209-223 GB/s on this GPU. So the lower bound is 1.991 / 0.223 =
+8.9 ms per token (at 0.209 GB/s: 9.5 ms), a ceiling of 105-112 tokens/s for this model
+on this GPU. 500 tokens/s would need 1.991 GB * 500 = 995 GB/s, 4.5x the measured read
+bandwidth and 3.9x the 256 GB/s memory bus spec. Measured vein speed is 92-98 tokens/s,
+86-94% of that ceiling. Batching does not help single-stream chat: token N+1 depends
+on token N.
 
 ## Notes
 
@@ -131,21 +146,27 @@ History of pp512 on this machine:
   the f32 kernel on the default x86-64-v3 build (15.9 t/s vs 28.9 t/s pp512), because
   the dot intrinsic is emulated without AVX-VNNI and per-block scaling adds scalar work.
 - GPU backend (`gpu.blood`): the Q4_0 matrices and the Q6_K output layer stay in video
-  memory (about 1.9 GB). For each matrix product the activation goes to the GPU and the
-  result comes back; RMSNorm, RoPE, attention, biases, SiLU and residuals stay on the
-  CPU. At upload, `q4_pack` repacks each Q4_0 matrix on the GPU into (per k-block)
-  contiguous 16-byte quant rows and a 2-byte scale row, so warps read weights with
-  coalesced loads. Kernels: `q4_gemm` (16 prompt tokens per group, one warp per 32
-  rows, float4 activation loads), `q4_gemv` (one token), `q6_gemv` (output layer).
-  Q, K and V share one input upload, one launch group and one read; gate and up do
-  too. GPU runs gave the same token ids as CPU for all benchmark checks and the same
-  chat answer as `llama-cli`.
+  memory (about 1.9 GB). At upload, `q4_pack` repacks each Q4_0 matrix on the GPU into
+  (per k-block) contiguous 16-byte quant rows and a 2-byte scale row, so warps read
+  weights with coalesced loads. Q, K and V share one buffer; gate and up share one. The
+  Q6_K output layer is repacked into a chunked layout with coalesced 16-byte loads.
+  Kernels: `q4_gemm` (prompt tokens, 16 per group), `q4_gemv` (one token, optional
+  residual add), `q6_gemv` (output layer), `argmaxf`.
+- Full-GPU generation path: for each token the host builds one command stream over all
+  36 layers that does RMSNorm, bias + RoPE, attention, SwiGLU, residual adds, KV cache
+  updates, the Q6_K output layer and argmax. Only the input token, the RoPE sin/cos
+  table and the final argmax index cross the bus. Attention is split over the context
+  into 8 chunks with 4 query heads per workgroup, then partial softmax results are
+  combined. Prompt processing uses the GPU only for the matrix products (grouped QKV
+  and gate/up launches); norm, RoPE, attention and SiLU stay on the CPU for the prompt.
+  The full-GPU path supports context lengths up to 4096 and assumes head_dim 128 with
+  8 query heads per KV head (Qwen2.5-3B shape). GPU runs gave the same token ids as CPU
+  for all benchmark checks and the same chat answer as `llama-cli`.
 - Single-token attention is split over 16 tasks by head (two heads per task) in both
   CPU and GPU modes. This made tg128 on the CPU 3.8 -> 5.4 t/s and on the GPU
   12 -> 32 t/s at the same token ids.
 - GPU limits: only NVIDIA OpenCL is tested; AMD/Intel and Apple OpenCL are not tested.
-  Attention and norms stay on the CPU, so short prompts and generation still pay host
-  transfer and kernel launch costs.
+  The full-GPU generation path is written for the Qwen2.5-3B shape and context <= 4096.
 - Tokenizer checks: ids match `llama-tokenize` exactly for plain text, punctuation,
   digits, contractions, multiple spaces, newlines, special tokens and the Qwen2.5 chat
   template. Greedy chat output matches `llama-cli` for "What is the capital of France?"
